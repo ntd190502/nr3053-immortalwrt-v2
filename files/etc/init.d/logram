@@ -1,0 +1,54 @@
+#!/bin/sh /etc/rc.common
+
+START=11
+
+CRIT_DIR="/etc/critical_logs"
+CRIT_FILE="${CRIT_DIR}/critical.log"
+CRIT_BAK="${CRIT_DIR}/critical.log.1"
+MAX_BYTES=524288
+
+rotate_crit_if_needed() {
+	[ -f "$CRIT_FILE" ] || return 0
+	sz="$(wc -c < "$CRIT_FILE" 2>/dev/null || echo 0)"
+	[ "$sz" -ge "$MAX_BYTES" ] && mv -f "$CRIT_FILE" "$CRIT_BAK"
+}
+
+harvest_pstore() {
+	mkdir -p /sys/fs/pstore 2>/dev/null || true
+	if ! awk '$2 == "/sys/fs/pstore" && $3 == "pstore" { f=1 } END { exit !f }' /proc/mounts; then
+		mount -t pstore pstore /sys/fs/pstore 2>/dev/null || return 0
+	fi
+	found=0
+	for f in /sys/fs/pstore/*; do
+		[ -f "$f" ] || continue
+		found=1
+		break
+	done
+	[ "$found" -eq 1 ] || return 0
+
+	mkdir -p "$CRIT_DIR"
+	rotate_crit_if_needed
+	{
+		printf '=== PSTORE CRASH HARVEST (%s) ===\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown)"
+		for f in /sys/fs/pstore/*; do
+			[ -f "$f" ] || continue
+			printf -- '--- %s ---\n' "${f##*/}"
+			tail -c 32768 "$f" 2>/dev/null || cat "$f" 2>/dev/null || true
+			printf '\n'
+			rm -f "$f" 2>/dev/null || true
+		done
+	} >> "$CRIT_FILE"
+}
+
+start() {
+	mkdir -p /tmp/log
+	if ! awk '$2 == "/tmp/log" && $3 == "tmpfs" { f=1 } END { exit !f }' /proc/mounts; then
+		mount -t tmpfs -o size=6M,nosuid,nodev,noexec,mode=0755 tmpfs_applog /tmp/log
+	fi
+	touch /tmp/log/wtmp /tmp/log/lastlog
+	harvest_pstore
+}
+
+boot() {
+	start
+}

@@ -1,0 +1,300 @@
+name: Build ImmortalWrt 25.12 v2 NR3053 (Aurora + Rust nr3053d)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'dts/**'
+      - 'configs/**'
+      - 'files/**'
+      - 'rust/**'
+      - 'scripts/**'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build-nr3053-v2-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  IMMORTALWRT_REPO: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+  IMMORTALWRT_BRANCH: "25.12"
+  AURORA_THEME_REPO: https://github.com/eamonxg/luci-theme-aurora.git
+  AURORA_CONFIG_REPO: https://github.com/eamonxg/luci-app-aurora-config.git
+  UBOOT_DHCPD_REPO: https://github.com/quytttb/bl-mt798x-dhcpd.git
+
+jobs:
+  build-nr3053d:
+    name: Build & Verify Rust nr3053d (aarch64-musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: 1. Checkout repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 2. Install Rust stable toolchain with aarch64-musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-musl
+
+      - name: 3. Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/nr3053d/target
+          key: cargo-nr3053d-${{ hashFiles('rust/nr3053d/Cargo.toml', 'rust/nr3053d/.cargo/config.toml') }}
+          restore-keys: |
+            cargo-nr3053d-
+
+      - name: 4. Format, Clippy, Unit Tests
+        working-directory: rust/nr3053d
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: 5. Cross-compile static aarch64-unknown-linux-musl binary
+        working-directory: rust/nr3053d
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-unknown-linux-musl
+          BIN="target/aarch64-unknown-linux-musl/release/nr3053d"
+          ls -lh "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -q "ARM aarch64"
+          file "$BIN" | grep -q "statically linked"
+          if readelf -d "$BIN" 2>/dev/null | grep -q "(NEEDED)"; then
+            echo "ERROR: nr3053d has dynamic DT_NEEDED entries!" >&2
+            readelf -d "$BIN" >&2
+            exit 1
+          fi
+          SIZE="$(stat -c %s "$BIN")"
+          test "$SIZE" -lt 1048576
+          echo "Verified static nr3053d size: ${SIZE} bytes (< 1 MiB)"
+
+      - name: 6. Upload nr3053d artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr3053d-aarch64-musl
+          path: rust/nr3053d/target/aarch64-unknown-linux-musl/release/nr3053d
+          retention-days: 7
+
+  build-firmware:
+    name: Build NR3053 v2 Firmware + U-Boot + APK Feed
+    needs: build-nr3053d
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: 1. Checkout NR3053 v2 overlay repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 2. Download verified Rust nr3053d binary
+        uses: actions/download-artifact@v4
+        with:
+          name: nr3053d-aarch64-musl
+          path: bin-overlay/
+
+      - name: 3. Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h /
+
+      - name: 4. Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gettext git \
+            libncurses5-dev libssl-dev python3 python3-setuptools \
+            rsync unzip zlib1g-dev file wget curl libelf-dev \
+            subversion swig time ccache \
+            device-tree-compiler gcc-aarch64-linux-gnu nodejs npm qemu-user-binfmt
+
+      - name: 5. Clone latest ImmortalWrt 25.12 MT798x rebase
+        run: |
+          git clone --depth 1 -b "${IMMORTALWRT_BRANCH}" "${IMMORTALWRT_REPO}" immortalwrt
+          git -C immortalwrt log -1 --oneline
+
+      - name: 6. Restore toolchain and download caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            immortalwrt/staging_dir/host
+            immortalwrt/staging_dir/toolchain-*
+            immortalwrt/dl
+          key: nr3053-v2-2512-${{ hashFiles('immortalwrt/feeds.conf.default', 'configs/nr3053-clean.defconfig') }}
+          restore-keys: |
+            nr3053-v2-2512-
+
+      - name: 7. Update feeds and clone latest Aurora theme
+        run: |
+          cd immortalwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          mkdir -p package/aurora
+          git clone --depth 1 "${AURORA_THEME_REPO}" package/aurora/luci-theme-aurora
+          git clone --depth 1 "${AURORA_CONFIG_REPO}" package/aurora/luci-app-aurora-config
+          ./scripts/feeds install -a
+
+      - name: 8. Inject NR3053 v2 DTS, clean profile, files, nr3053d & config
+        run: |
+          set -euo pipefail
+          # Remove default-settings-chn from DEFAULT_PACKAGES.tweak
+          sed -i 's/default-settings-chn //g; s/default-settings-chn//g' immortalwrt/include/target.mk
+
+          # Update Device/viettel_nr3053 in filogic-ext.mk for sdmc,nr3053 compat and zero bloat
+          python3 - <<'PY'
+          from pathlib import Path
+          mk = Path("immortalwrt/target/linux/mediatek/image/filogic-ext.mk")
+          txt = mk.read_text(encoding="utf-8")
+          old = "SUPPORTED_DEVICES := viettel,nr3053"
+          new = (
+              "SUPPORTED_DEVICES := viettel,nr3053 sdmc,nr3053\n"
+              "  DEVICE_PACKAGES := -default-settings -default-settings-chn -automount -autosamba -mtk-smp"
+          )
+          if old not in txt:
+              raise SystemExit("Could not find viettel,nr3053 in filogic-ext.mk")
+          txt = txt.replace(old, new, 1)
+          mk.write_text(txt, encoding="utf-8")
+          PY
+
+          # Copy unlocked DTS (USB 3.0/2.0 + Ramoops + &hnat single-GMAC + sdmc,nr3053)
+          cp -f dts/mt7981b-viettel-nr3053.dts immortalwrt/target/linux/mediatek/dts-ext/mt7981b-viettel-nr3053.dts
+
+          # Copy custom rootfs overlay + static Rust nr3053d + multi-call symlinks
+          rm -rf immortalwrt/files
+          cp -a files immortalwrt/files
+          find immortalwrt/files -type f -exec sed -i 's/\r$//' {} +
+          mkdir -p immortalwrt/files/usr/sbin
+          cp -f bin-overlay/nr3053d immortalwrt/files/usr/sbin/nr3053d
+          chmod 0755 immortalwrt/files/usr/sbin/nr3053d
+          ln -sf nr3053d immortalwrt/files/usr/sbin/nr3053-role
+          ln -sf nr3053d immortalwrt/files/usr/sbin/nr3053-tune
+          ln -sf nr3053d immortalwrt/files/usr/sbin/gpio14-ctl
+          chmod +x \
+            immortalwrt/files/etc/init.d/* \
+            immortalwrt/files/etc/uci-defaults/* \
+            immortalwrt/files/etc/rc.button/*
+
+          # Generate merged clean .config
+          python3 scripts/generate_config.py \
+            immortalwrt/defconfig/mt7981-ax3000.config \
+            configs/nr3053-clean.defconfig \
+            immortalwrt/.config
+
+          cd immortalwrt
+          make defconfig
+
+          # Pre-build policy assertions
+          grep -Fxq "CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_viettel_nr3053=y" .config
+          grep -Fxq "CONFIG_PACKAGE_luci-theme-aurora=y" .config
+          grep -Fxq "CONFIG_PACKAGE_luci-app-aurora-config=y" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-usb3=y" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-wireguard=m" .config
+          ! grep -Fq "CONFIG_PACKAGE_default-settings-chn=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_luci-theme-argon=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_kmod-ata-core=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_openssh-keygen=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_libfido2=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_tcpdump=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_blockd=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_kmod-cryptodev=y" .config
+          ! grep -Fq "CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y" .config
+
+      - name: 9. Download sources
+        run: |
+          cd immortalwrt
+          make -j8 download V=s || make -j1 download V=s
+
+      - name: 10. Compile ImmortalWrt firmware
+        run: |
+          cd immortalwrt
+          make -j"$(nproc)" V=s || make -j1 V=s
+
+      - name: 11. Build latest U-Boot 2025 DHCPD + WebUI + Telnet Failsafe FIP
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "${UBOOT_DHCPD_REPO}" uboot-dhcpd
+          git -C uboot-dhcpd log -1 --oneline
+          make -C uboot-dhcpd BOARD=viettel_nr3053 VERSION=SP2 VARIANT=default BUILD_LOG=y
+          find uboot-dhcpd/output -maxdepth 2 -type f -ls
+
+      - name: 12. Collect and verify firmware artifacts
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-sysupgrade.itb dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-initramfs-recovery.itb dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-bl31-uboot.fip dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-preloader.bin dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*.manifest dist/
+          cp bin-overlay/nr3053d dist/nr3053d
+
+          FIP_DHCPD="$(find uboot-dhcpd/output -maxdepth 2 -type f -name 'fip-*viettel*nr3053*.bin' | head -n 1)"
+          BL2_DHCPD="$(find uboot-dhcpd/output -maxdepth 2 -type f -name 'bl2-*viettel*nr3053*.img' | head -n 1)"
+          test -n "${FIP_DHCPD}" && cp "${FIP_DHCPD}" dist/nr3053-uboot-2025-dhcpd-webui-fip.bin
+          test -n "${BL2_DHCPD}" && cp "${BL2_DHCPD}" dist/nr3053-bl2-preloader-sp2.img
+
+          SYS_ITB="$(find dist -maxdepth 1 -type f -name '*-sysupgrade.itb' | head -n 1)"
+          REC_ITB="$(find dist -maxdepth 1 -type f -name '*-initramfs-recovery.itb' | head -n 1)"
+          immortalwrt/staging_dir/host/bin/fwtool -q -i /tmp/meta.json "${SYS_ITB}"
+          cat /tmp/meta.json
+          if [ -x immortalwrt/staging_dir/host/bin/dumpimage ]; then
+            immortalwrt/staging_dir/host/bin/dumpimage -l "${SYS_ITB}"
+            immortalwrt/staging_dir/host/bin/dumpimage -l "${REC_ITB}"
+          fi
+
+          (cd dist && sha256sum -- * > sha256sums && sha256sum -c sha256sums)
+          ls -lh dist/
+
+      - name: 13. Publish APK kmods repository to gh-pages
+        run: |
+          set -euo pipefail
+          PKG_SRC="immortalwrt/bin/targets/mediatek/filogic/packages"
+          test -f "${PKG_SRC}/packages.adb"
+
+          WORK="/tmp/gh-pages-pub"
+          rm -rf "${WORK}"
+          mkdir -p "${WORK}/targets/mediatek/filogic/packages"
+          cp -a "${PKG_SRC}/." "${WORK}/targets/mediatek/filogic/packages/"
+          touch "${WORK}/.nojekyll"
+
+          cd "${WORK}"
+          git init
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git checkout -b gh-pages
+          git add -A
+          git commit -m "Publish NR3053 v2 25.12 APK kmods (${{ github.run_number }})"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
+
+      - name: 14. Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr3053-v2-aurora-release
+          path: dist/
+          retention-days: 14
+
+      - name: 15. Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v25.12-v2-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v2 Clean + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          generate_release_notes: true
+          make_latest: true
+          files: dist/*

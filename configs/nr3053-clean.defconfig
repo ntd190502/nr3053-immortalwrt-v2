@@ -1,0 +1,174 @@
+# Clean ImmortalWrt 25.12 v2 Overlay Config for Viettel NR3053 (MT7981B)
+
+# Target: Single device only
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+CONFIG_TARGET_MULTI_PROFILE=y
+CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_viettel_nr3053=y
+CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_viettel_nr3053=""
+
+# Silicon optimization: Cortex-A53 + ARMv8 Crypto/CRC
+CONFIG_DEVEL=y
+CONFIG_TARGET_OPTIONS=y
+CONFIG_TARGET_OPTIMIZATION="-Os -pipe -mcpu=cortex-a53+crypto+crc"
+CONFIG_TOOLCHAINOPTS=y
+CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+CONFIG_INCLUDE_CONFIG=y
+
+# 512MB RAM Wi-Fi buffer headroom (do not aggressively shrink SKB pools)
+# CONFIG_MTK_MEMORY_SHRINK_AGGRESS is not set
+
+# Core MediaTek Wi-Fi 6 + Dual PPE HNAT + WARP/WED
+CONFIG_PACKAGE_kmod-conninfra=y
+CONFIG_PACKAGE_kmod-mt_wifi=y
+CONFIG_PACKAGE_kmod-mediatek_hnat=y
+CONFIG_PACKAGE_kmod-warp=y
+CONFIG_PACKAGE_kmod-nf-flow=y
+CONFIG_PACKAGE_kmod-tcp-bbr=y
+CONFIG_PACKAGE_kmod-thermal=y
+
+# Pstore / Ramoops crash persistence (built-in kernel)
+CONFIG_KERNEL_PSTORE=y
+CONFIG_KERNEL_PSTORE_RAM=y
+CONFIG_KERNEL_PSTORE_CONSOLE=y
+CONFIG_KERNEL_PSTORE_PMSG=y
+
+# Hardware LEDs (netdev) & GPIO buttons
+CONFIG_PACKAGE_kmod-leds-gpio=y
+CONFIG_PACKAGE_kmod-ledtrig-netdev=y
+CONFIG_PACKAGE_kmod-gpio-button-hotplug=y
+
+# USB 3.0 / 2.0 + Storage built-in
+CONFIG_PACKAGE_kmod-usb-core=y
+CONFIG_PACKAGE_kmod-usb3=y
+CONFIG_PACKAGE_kmod-usb-xhci-hcd=y
+CONFIG_PACKAGE_kmod-usb-xhci-mtk=y
+CONFIG_PACKAGE_kmod-usb-storage=y
+CONFIG_PACKAGE_kmod-usb-storage-uas=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-nls-base=y
+CONFIG_PACKAGE_kmod-nls-utf8=y
+CONFIG_PACKAGE_kmod-nls-cp437=y
+CONFIG_PACKAGE_kmod-nls-iso8859-1=y
+CONFIG_PACKAGE_block-mount=y
+
+# Essential system & MTK silicon utilities
+CONFIG_PACKAGE_uboot-envtools=y
+CONFIG_PACKAGE_ethtool=y
+CONFIG_PACKAGE_iw=y
+CONFIG_PACKAGE_iwinfo-ucode=y
+CONFIG_PACKAGE_wireless-regdb=y
+CONFIG_PACKAGE_htop=y
+CONFIG_PACKAGE_nano=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_ca-certificates=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_tc-tiny=y
+CONFIG_PACKAGE_datconf=y
+CONFIG_PACKAGE_ucode-mod-datconf=y
+CONFIG_PACKAGE_l1util=y
+CONFIG_PACKAGE_ucode-mod-l1parser=y
+CONFIG_PACKAGE_kvcedit=y
+CONFIG_PACKAGE_libkvcutil=y
+CONFIG_PACKAGE_mii_mgr=y
+CONFIG_PACKAGE_regs=y
+CONFIG_PACKAGE_switch=y
+CONFIG_PACKAGE_wifi-dats=y
+CONFIG_PACKAGE_mtkhqos_util=y
+CONFIG_PACKAGE_mtwifi-cfg-ucode=y
+CONFIG_PACKAGE_luci-app-mtwifi-cfg=y
+CONFIG_PACKAGE_luci-app-turboacc-mtk=y
+CONFIG_PACKAGE_luci-app-eqos-mtk=y
+
+# LuCI + Aurora Theme (English + Vietnamese only)
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-base=y
+CONFIG_PACKAGE_luci-compat=y
+CONFIG_PACKAGE_luci-mod-admin-full=y
+CONFIG_PACKAGE_luci-theme-aurora=y
+CONFIG_PACKAGE_luci-app-aurora-config=y
+CONFIG_PACKAGE_luci-theme-bootstrap=y
+CONFIG_LUCI_LANG_vi=y
+CONFIG_PACKAGE_luci-i18n-base-vi=y
+CONFIG_PACKAGE_luci-i18n-firewall-vi=y
+CONFIG_PACKAGE_luci-i18n-package-manager-vi=y
+
+# Modular kmods (=m) published to GitHub Pages APK repo (NOT baked into ROM)
+CONFIG_PACKAGE_kmod-wireguard=m
+CONFIG_PACKAGE_kmod-tun=m
+CONFIG_PACKAGE_kmod-nft-tproxy=m
+CONFIG_PACKAGE_kmod-nft-socket=m
+CONFIG_PACKAGE_kmod-nft-bridge=m
+CONFIG_PACKAGE_kmod-nft-netdev=m
+CONFIG_PACKAGE_kmod-veth=m
+CONFIG_PACKAGE_kmod-macvlan=m
+CONFIG_PACKAGE_kmod-ipip=m
+CONFIG_PACKAGE_kmod-gre=m
+CONFIG_PACKAGE_kmod-sit=m
+CONFIG_PACKAGE_kmod-vxlan=m
+CONFIG_PACKAGE_kmod-pppol2tp=m
+CONFIG_PACKAGE_kmod-mppe=m
+CONFIG_PACKAGE_kmod-sched-cake=m
+CONFIG_PACKAGE_kmod-sched-core=m
+CONFIG_PACKAGE_kmod-ifb=m
+CONFIG_PACKAGE_kmod-nf-nathelper-extra=m
+CONFIG_PACKAGE_kmod-ipt-nat-extra=m
+CONFIG_PACKAGE_kmod-ipt-tproxy=m
+CONFIG_PACKAGE_kmod-ipt-ipset=m
+CONFIG_PACKAGE_kmod-usb-net-rndis=m
+CONFIG_PACKAGE_kmod-usb-net-cdc-ether=m
+CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=m
+CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=m
+CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=m
+CONFIG_PACKAGE_kmod-usb-net-ipheth=m
+CONFIG_PACKAGE_kmod-usb-serial-option=m
+CONFIG_PACKAGE_kmod-usb-serial-ch341=m
+CONFIG_PACKAGE_kmod-usb-serial-cp210x=m
+CONFIG_PACKAGE_kmod-usb-serial-ftdi=m
+CONFIG_PACKAGE_kmod-fs-ntfs3=m
+CONFIG_PACKAGE_kmod-fs-btrfs=m
+CONFIG_PACKAGE_kmod-fs-f2fs=m
+CONFIG_PACKAGE_kmod-fs-cifs=m
+CONFIG_PACKAGE_kmod-crypto-hw-safexcel=m
+CONFIG_PACKAGE_kmod-crypto-chacha20poly1305=m
+CONFIG_PACKAGE_kmod-zram=m
+
+# Strictly forbidden bloatware (including upstream mt7981-ax3000 leaks)
+# CONFIG_LUCI_LANG_zh_Hans is not set
+# CONFIG_PACKAGE_default-settings is not set
+# CONFIG_PACKAGE_default-settings-chn is not set
+# CONFIG_PACKAGE_automount is not set
+# CONFIG_PACKAGE_autosamba is not set
+# CONFIG_PACKAGE_luci-app-upnp is not set
+# CONFIG_PACKAGE_miniupnpd is not set
+# CONFIG_PACKAGE_luci-theme-argon is not set
+# CONFIG_PACKAGE_luci-app-argon-config is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap-mod is not set
+# CONFIG_PACKAGE_zram-swap is not set
+# CONFIG_PACKAGE_adguardhome is not set
+# CONFIG_PACKAGE_luci-app-adblock is not set
+# CONFIG_PACKAGE_luci-app-ddns is not set
+# CONFIG_PACKAGE_tailscale is not set
+# CONFIG_PACKAGE_kmod-ata-core is not set
+# CONFIG_PACKAGE_ebtables is not set
+# CONFIG_PACKAGE_kmod-ebtables is not set
+# CONFIG_PACKAGE_kmod-ebtables-ipv4 is not set
+# CONFIG_PACKAGE_kmod-ebtables-ipv6 is not set
+# CONFIG_PACKAGE_blockd is not set
+# CONFIG_PACKAGE_kmod-fs-autofs4 is not set
+# CONFIG_PACKAGE_libfido2 is not set
+# CONFIG_PACKAGE_libcbor is not set
+# CONFIG_PACKAGE_libevdev is not set
+# CONFIG_PACKAGE_openssh-keygen is not set
+# CONFIG_PACKAGE_libstdcpp is not set
+# CONFIG_PACKAGE_tcpdump is not set
+# CONFIG_PACKAGE_libpcap is not set
+# CONFIG_PACKAGE_libopenssl-devcrypto is not set
+# CONFIG_PACKAGE_libopenssl-afalg_sync is not set
+# CONFIG_PACKAGE_kmod-cryptodev is not set
+# CONFIG_PACKAGE_mtk-smp is not set

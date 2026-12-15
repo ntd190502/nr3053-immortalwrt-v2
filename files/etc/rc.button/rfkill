@@ -1,0 +1,15 @@
+#!/bin/sh
+# MESH button multi-function handler (delegated to Rust nr3053d):
+#   < 2s press : Toggle Stealth LED Night Mode
+#   >= 5s hold : Write rotated diagnostic snapshot & blink green LED 3 true pulses
+
+[ "$ACTION" = "released" ] || exit 0
+SEEN="${SEEN:-0}"
+
+if [ "$SEEN" -lt 2 ]; then
+	/usr/sbin/nr3053d stealth-toggle
+elif [ "$SEEN" -ge 5 ]; then
+	/usr/sbin/nr3053d snapshot
+fi
+
+exit 0

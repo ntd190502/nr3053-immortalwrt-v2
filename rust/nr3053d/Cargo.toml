@@ -1,0 +1,15 @@
+[package]
+name = "nr3053d"
+version = "2.0.0"
+edition = "2021"
+description = "Unified zero-fork hardware daemon & CLI for Viettel NR3053 (MT7981B)"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Mirror MESH button handler for boards mapping MESH key to KEY_WPS_BUTTON
+exec /etc/rc.button/rfkill "$@"
