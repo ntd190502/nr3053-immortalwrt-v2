@@ -163,7 +163,7 @@ jobs:
           old = "SUPPORTED_DEVICES := viettel,nr3053"
           new = (
               "SUPPORTED_DEVICES := viettel,nr3053 sdmc,nr3053\n"
-              "  DEVICE_PACKAGES := -default-settings -default-settings-chn -automount -autosamba -mtk-smp"
+              "  DEVICE_PACKAGES := -default-settings -default-settings-chn -automount -autosamba -mtk-smp -hnat-detect"
           )
           if old not in txt:
               raise SystemExit("Could not find viettel,nr3053 in filogic-ext.mk")
@@ -209,6 +209,9 @@ jobs:
           ! grep -Fq "CONFIG_PACKAGE_kmod-ata-core=y" .config
           ! grep -Fq "CONFIG_PACKAGE_openssh-keygen=y" .config
           ! grep -Fq "CONFIG_PACKAGE_libfido2=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_libudev-zero=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_libevdev=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_hnat-detect=y" .config
           ! grep -Fq "CONFIG_PACKAGE_tcpdump=y" .config
           ! grep -Fq "CONFIG_PACKAGE_blockd=y" .config
           ! grep -Fq "CONFIG_PACKAGE_kmod-cryptodev=y" .config
@@ -293,8 +296,8 @@ jobs:
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v2-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v2 Clean + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v2.1-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v2.1 Clean + Aurora + nr3053d (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

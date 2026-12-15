@@ -41,6 +41,8 @@ FORBIDDEN_EXACT = {
     "CONFIG_PACKAGE_libfido2",
     "CONFIG_PACKAGE_libcbor",
     "CONFIG_PACKAGE_libevdev",
+    "CONFIG_PACKAGE_libudev-zero",
+    "CONFIG_PACKAGE_hnat-detect",
     "CONFIG_PACKAGE_openssh-keygen",
     "CONFIG_PACKAGE_libstdcpp",
     "CONFIG_PACKAGE_tcpdump",

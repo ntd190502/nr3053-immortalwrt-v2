@@ -50,6 +50,8 @@ FORBIDDEN_MANIFEST_PKGS = [
     "libfido2-1",
     "libcbor0",
     "libevdev",
+    "libudev-zero",
+    "hnat-detect",
     "openssh-keygen",
     "tcpdump",
     "blockd",

@@ -20,9 +20,13 @@ fn write_if_exists(path: &str, value: &str) {
     }
 }
 
-fn read_trimmed(path: &str) -> String {
+fn first_line_trimmed(content: &str) -> &str {
+    content.lines().next().unwrap_or("").trim()
+}
+
+fn read_first_line(path: &str) -> String {
     fs::read_to_string(path)
-        .map(|s| s.trim().to_string())
+        .map(|s| first_line_trimmed(&s).to_string())
         .unwrap_or_default()
 }
 
@@ -141,29 +145,39 @@ fn sync_turboacc_uci(role: &str) {
     }
 }
 
-fn apply_hnat(role: &str) {
+fn apply_hnat(role: &str, force_settings: bool) {
     if !Path::new(HNAT_DIR).is_dir() {
         return;
     }
+    let cur_hook = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
     if role == "ap" {
-        write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "0\n");
+        if cur_hook != "disabled" && cur_hook != "0" {
+            write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "0\n");
+        }
         return;
     }
 
-    let cur_wan = read_trimmed(&format!("{HNAT_DIR}/hnat_wan_if"));
-    let cur_lan = read_trimmed(&format!("{HNAT_DIR}/hnat_lan_if"));
-    let cur_ppd = read_trimmed(&format!("{HNAT_DIR}/hnat_ppd_if"));
+    let cur_wan = read_first_line(&format!("{HNAT_DIR}/hnat_wan_if"));
+    let cur_lan = read_first_line(&format!("{HNAT_DIR}/hnat_lan_if"));
+    let cur_ppd = read_first_line(&format!("{HNAT_DIR}/hnat_ppd_if"));
 
+    let mut reapplied = false;
     if cur_wan != "wan" || cur_lan != "lan" || cur_ppd != "eth0" {
         write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "0\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_ppd_if"), "eth0\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_wan_if"), "wan\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_lan_if"), "lan\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_lan2_if"), "/\n");
+        reapplied = true;
     }
-    write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "1\n");
-    write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "1 5\n");
-    write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "7 0\n");
+    if reapplied || (cur_hook != "enabled" && cur_hook != "1") {
+        write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "1\n");
+        reapplied = true;
+    }
+    if force_settings || reapplied {
+        write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "1 5\n");
+        write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "7 0\n");
+    }
 }
 
 fn parse_interrupts_affinity(content: &str, role: &str) -> Vec<(String, &'static str)> {
@@ -277,7 +291,7 @@ pub fn apply_all(sync_uci: bool) {
     if sync_uci {
         sync_turboacc_uci(&role);
     }
-    apply_hnat(&role);
+    apply_hnat(&role, true);
     apply_ethtool_tuning();
     apply_irq_affinity(&role);
     apply_rps_xps();
@@ -285,7 +299,7 @@ pub fn apply_all(sync_uci: bool) {
 
 pub fn apply_dynamic_netdev_tuning() {
     let role = uci::get_role();
-    apply_hnat(&role);
+    apply_hnat(&role, false);
     apply_ethtool_tuning();
     apply_irq_affinity(&role);
     apply_rps_xps();
@@ -329,9 +343,9 @@ pub fn write_manual_snapshot() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let uptime = read_trimmed("/proc/uptime");
+    let uptime = read_first_line("/proc/uptime");
     let temp_mc = gpio::read_temp_mc();
-    let hnat = read_trimmed(&format!("{HNAT_DIR}/hook_toggle"));
+    let hnat = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
     let mem_avail = read_mem_available_mb();
     let dmesg_tail = Command::new("dmesg")
         .output()
@@ -395,7 +409,7 @@ pub fn print_status() {
     let gpio14 = uci::get_gpio14_mode();
     let turboacc_fp = uci::get("turboacc.config.fastpath").unwrap_or_else(|| "none".to_string());
     let hnat = {
-        let v = read_trimmed(&format!("{HNAT_DIR}/hook_toggle"));
+        let v = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
         if v.is_empty() {
             "unavailable".to_string()
         } else {
@@ -452,5 +466,13 @@ mod tests {
                 ("34".to_string(), "1"),
             ]
         );
+    }
+
+    #[test]
+    fn hnat_first_line_parses_multiline_debugfs() {
+        assert_eq!(first_line_trimmed("wan\ng_wandev=wan\n"), "wan");
+        assert_eq!(first_line_trimmed("eth0\ng_ppdev=eth0\n"), "eth0");
+        assert_eq!(first_line_trimmed("enabled\n"), "enabled");
+        assert_eq!(first_line_trimmed(""), "");
     }
 }

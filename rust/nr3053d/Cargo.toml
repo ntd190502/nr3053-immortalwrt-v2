@@ -1,6 +1,6 @@
 [package]
 name = "nr3053d"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Unified zero-fork hardware daemon & CLI for Viettel NR3053 (MT7981B)"
 

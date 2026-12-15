@@ -46,6 +46,8 @@ fix_ubootenv() {
 	fi
 	env_dev=""
 	env_dev2=""
+	env_sz="0x1f000"
+	sec_sz="0x1f000"
 	if [ -d /sys/class/ubi ]; then
 		for vol in /sys/class/ubi/ubi0_*; do
 			[ -r "$vol/name" ] || continue
@@ -60,7 +62,11 @@ fix_ubootenv() {
 	fi
 	if [ -z "$env_dev" ] && [ -r /proc/mtd ]; then
 		mtd_idx="$(awk -F: '/"u-boot-env"/ {gsub("mtd","",$1); print $1; exit}' /proc/mtd)"
-		[ -n "$mtd_idx" ] && [ -e "/dev/mtd${mtd_idx}" ] && env_dev="/dev/mtd${mtd_idx}"
+		if [ -n "$mtd_idx" ] && [ -e "/dev/mtd${mtd_idx}" ]; then
+			env_dev="/dev/mtd${mtd_idx}"
+			env_sz="0x20000"
+			sec_sz="0x20000"
+		fi
 	fi
 	[ -n "$env_dev" ] || return 0
 
@@ -68,22 +74,22 @@ fix_ubootenv() {
 		printf 'config ubootenv\n'
 		printf "\toption dev '%s'\n" "$env_dev"
 		printf "\toption offset '0x0'\n"
-		printf "\toption envsize '0x1f000'\n"
-		printf "\toption secsize '0x1f000'\n"
+		printf "\toption envsize '%s'\n" "$env_sz"
+		printf "\toption secsize '%s'\n" "$sec_sz"
 		printf "\toption numsec '1'\n"
 		if [ -n "$env_dev2" ]; then
 			printf '\nconfig ubootenv\n'
 			printf "\toption dev '%s'\n" "$env_dev2"
 			printf "\toption offset '0x0'\n"
-			printf "\toption envsize '0x1f000'\n"
-			printf "\toption secsize '0x1f000'\n"
+			printf "\toption envsize '%s'\n" "$env_sz"
+			printf "\toption secsize '%s'\n" "$sec_sz"
 			printf "\toption numsec '1'\n"
 		fi
 	} > /etc/config/ubootenv
 
 	{
-		printf '%s 0x0 0x1f000 0x1f000 1\n' "$env_dev"
-		[ -n "$env_dev2" ] && printf '%s 0x0 0x1f000 0x1f000 1\n' "$env_dev2"
+		printf '%s 0x0 %s %s 1\n' "$env_dev" "$env_sz" "$sec_sz"
+		[ -n "$env_dev2" ] && printf '%s 0x0 %s %s 1\n' "$env_dev2" "$env_sz" "$sec_sz"
 	} > /etc/fw_env.config
 }
 fix_ubootenv
@@ -95,9 +101,13 @@ https://ntd190502.github.io/nr3053-immortalwrt-v2/targets/mediatek/filogic/packa
 EOF
 fi
 
-# 7. Neutralize conflicting stock affinity/hnat scripts if pulled in by any dependency
+# 7. Neutralize conflicting stock affinity/hnat scripts & firewall hook if present
 [ -x /etc/init.d/mtk_smp ] && /etc/init.d/mtk_smp disable 2>/dev/null || true
 rm -f /etc/hotplug.d/net/30-ext-devices-rps-setting /etc/hotplug.d/iface/99-hnat-detect
+if uci -q get firewall.hnat_detect >/dev/null 2>&1; then
+	uci -q delete firewall.hnat_detect
+	uci commit firewall
+fi
 
 # 8. Enable core clean services
 /etc/init.d/logram enable 2>/dev/null || true
