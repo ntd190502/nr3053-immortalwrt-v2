@@ -53,7 +53,12 @@ pub fn strip_syslog_timestamp(line: &str) -> &str {
     let mut rest = line;
     // Standard logread format: 5 whitespace-separated fields: Www Mmm DD HH:MM:SS YYYY
     let bytes = line.as_bytes();
-    if bytes.len() > 25 && bytes[3] == b' ' && bytes[7] == b' ' && bytes[10] == b' ' && bytes[19] == b' ' {
+    if bytes.len() > 25
+        && bytes[3] == b' '
+        && bytes[7] == b' '
+        && bytes[10] == b' '
+        && bytes[19] == b' '
+    {
         if let Some(after) = line.get(25..) {
             rest = after.trim_start();
         }
@@ -136,11 +141,7 @@ pub fn run_critlog(shutdown: &AtomicBool) {
                 last_body.push_str(body);
 
                 rotate_if_needed();
-                if let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(CRIT_FILE)
-                {
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(CRIT_FILE) {
                     if suppressed > 0 {
                         let _ = writeln!(
                             f,
@@ -178,10 +179,18 @@ mod tests {
 
     #[test]
     fn critical_matcher_filters_expected_events() {
-        assert!(is_critical_line("Wed Dec 16 00:10:01 2026 kern.crit kernel: OOM"));
-        assert!(is_critical_line("Wed Dec 16 00:10:01 2026 kern.err kernel: UBI error: bad PEB"));
-        assert!(!is_critical_line("Wed Dec 16 00:10:01 2026 daemon.info hostapd: STA connected"));
-        assert!(!is_critical_line("Wed Dec 16 00:10:01 2026 user.info nr3053d: UBI error test"));
+        assert!(is_critical_line(
+            "Wed Dec 16 00:10:01 2026 kern.crit kernel: OOM"
+        ));
+        assert!(is_critical_line(
+            "Wed Dec 16 00:10:01 2026 kern.err kernel: UBI error: bad PEB"
+        ));
+        assert!(!is_critical_line(
+            "Wed Dec 16 00:10:01 2026 daemon.info hostapd: STA connected"
+        ));
+        assert!(!is_critical_line(
+            "Wed Dec 16 00:10:01 2026 user.info nr3053d: UBI error test"
+        ));
     }
 
     #[test]

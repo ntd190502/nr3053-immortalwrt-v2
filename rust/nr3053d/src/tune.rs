@@ -123,7 +123,11 @@ fn sync_turboacc_uci(role: &str) {
     if uci::get("turboacc.config").is_none() {
         return;
     }
-    let desired_fastpath = if role == "ap" { "none" } else { "mediatek_hnat" };
+    let desired_fastpath = if role == "ap" {
+        "none"
+    } else {
+        "mediatek_hnat"
+    };
     let mut dirty = false;
 
     if uci::get("turboacc.config.fastpath").as_deref() != Some(desired_fastpath) {
@@ -215,7 +219,10 @@ fn apply_irq_affinity(role: &str) {
         return;
     };
     for (irq, mask) in parse_interrupts_affinity(&content, role) {
-        write_if_exists(&format!("/proc/irq/{irq}/smp_affinity"), &format!("{mask}\n"));
+        write_if_exists(
+            &format!("/proc/irq/{irq}/smp_affinity"),
+            &format!("{mask}\n"),
+        );
     }
 }
 
@@ -298,7 +305,10 @@ pub fn set_role(role: &str) -> Result<(), &'static str> {
 
 pub fn toggle_stealth_led() {
     let next = !uci::get_stealth_led();
-    let _ = uci::set("system.@system[0].stealth_led", if next { "1" } else { "0" });
+    let _ = uci::set(
+        "system.@system[0].stealth_led",
+        if next { "1" } else { "0" },
+    );
     let _ = uci::commit("system");
     apply_leds(next);
 }

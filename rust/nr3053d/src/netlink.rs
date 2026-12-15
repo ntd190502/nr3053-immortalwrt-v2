@@ -58,14 +58,7 @@ pub fn run_listener(shutdown: &AtomicBool) {
     let mut pending_since: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Relaxed) {
-        let n = unsafe {
-            libc::recv(
-                fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n > 0 {
             if pending_since.is_none() {
                 pending_since = Some(Instant::now());

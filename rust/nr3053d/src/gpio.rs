@@ -171,7 +171,9 @@ impl GpioBackend {
                 }
                 Ok(())
             }
-            Self::SysfsLegacy { value_path } => fs::write(value_path, if high { "1\n" } else { "0\n" }),
+            Self::SysfsLegacy { value_path } => {
+                fs::write(value_path, if high { "1\n" } else { "0\n" })
+            }
         }
     }
 }

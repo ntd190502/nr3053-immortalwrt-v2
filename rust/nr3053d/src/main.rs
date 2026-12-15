@@ -18,8 +18,14 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 fn install_signal_handlers() {
     unsafe {
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 }
 
@@ -81,10 +87,7 @@ fn main() {
         }
         "gpio14-ctl" => {
             install_signal_handlers();
-            let mode = args
-                .get(1)
-                .cloned()
-                .unwrap_or_else(uci::get_gpio14_mode);
+            let mode = args.get(1).cloned().unwrap_or_else(uci::get_gpio14_mode);
             gpio::run_mode(&mode, &SHUTDOWN);
             return;
         }
@@ -114,10 +117,7 @@ fn main() {
         "status" => tune::print_status(),
         "gpio" => {
             install_signal_handlers();
-            let mode = args
-                .get(2)
-                .cloned()
-                .unwrap_or_else(uci::get_gpio14_mode);
+            let mode = args.get(2).cloned().unwrap_or_else(uci::get_gpio14_mode);
             gpio::run_mode(&mode, &SHUTDOWN);
         }
         "stealth-toggle" => tune::toggle_stealth_led(),
