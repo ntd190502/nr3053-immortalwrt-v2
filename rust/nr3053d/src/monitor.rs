@@ -157,9 +157,10 @@ fn read_u64_file(path: &str) -> u64 {
 
 fn read_hostname() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|_| "NR3053".to_string())
+        .unwrap_or_else(|| "NR3053".to_string())
 }
 
 fn format_health_json(
