@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v2 NR3053 (Aurora + Rust nr3053d)
+name: Build ImmortalWrt 25.12 v3 Hybrid NR3053 (Aurora + Rust nr3053d)
 
 on:
   workflow_dispatch:
@@ -152,8 +152,8 @@ jobs:
       - name: 8. Inject NR3053 v2 DTS, clean profile, files, nr3053d & config
         run: |
           set -euo pipefail
-          # Remove default-settings-chn from DEFAULT_PACKAGES.tweak
-          sed -i 's/default-settings-chn //g; s/default-settings-chn//g' immortalwrt/include/target.mk
+          # Remove default-settings-chn and urngd from DEFAULT_PACKAGES.tweak / DEFAULT_PACKAGES
+          sed -i 's/default-settings-chn //g; s/default-settings-chn//g; s/urngd //g; s/urngd//g' immortalwrt/include/target.mk
 
           # Update Device/viettel_nr3053 in filogic-ext.mk for sdmc,nr3053 compat and zero bloat
           python3 - <<'PY'
@@ -163,7 +163,7 @@ jobs:
           old = "SUPPORTED_DEVICES := viettel,nr3053"
           new = (
               "SUPPORTED_DEVICES := viettel,nr3053 sdmc,nr3053\n"
-              "  DEVICE_PACKAGES := -default-settings -default-settings-chn -automount -autosamba -mtk-smp -hnat-detect"
+              "  DEVICE_PACKAGES := -default-settings -default-settings-chn -automount -autosamba -mtk-smp -hnat-detect -wpad-openssl -urngd"
           )
           if old not in txt:
               raise SystemExit("Could not find viettel,nr3053 in filogic-ext.mk")
@@ -203,7 +203,12 @@ jobs:
           grep -Fxq "CONFIG_PACKAGE_luci-theme-aurora=y" .config
           grep -Fxq "CONFIG_PACKAGE_luci-app-aurora-config=y" .config
           grep -Fxq "CONFIG_PACKAGE_kmod-usb3=y" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-sched-cake=y" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-zram=y" .config
           grep -Fxq "CONFIG_PACKAGE_kmod-wireguard=m" .config
+          ! grep -Fq "CONFIG_PACKAGE_wpad-openssl=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_urngd=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_luci-compat=y" .config
           ! grep -Fq "CONFIG_PACKAGE_default-settings-chn=y" .config
           ! grep -Fq "CONFIG_PACKAGE_luci-theme-argon=y" .config
           ! grep -Fq "CONFIG_PACKAGE_kmod-ata-core=y" .config
@@ -296,8 +301,8 @@ jobs:
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v2.1-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v2.1 Clean + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v3-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v3 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

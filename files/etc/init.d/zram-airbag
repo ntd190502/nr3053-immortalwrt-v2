@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+
+START=12
+STOP=90
+
+ZRAM_DEV="/dev/zram0"
+ZRAM_SYS="/sys/block/zram0"
+ZRAM_BYTES=134217728
+
+start() {
+	[ -b "$ZRAM_DEV" ] || modprobe zram 2>/dev/null || return 0
+	[ -d "$ZRAM_SYS" ] || return 0
+	grep -q "$ZRAM_DEV" /proc/swaps 2>/dev/null && return 0
+
+	echo 1 > "${ZRAM_SYS}/reset" 2>/dev/null || true
+
+	if [ -r "${ZRAM_SYS}/comp_algorithm" ]; then
+		algos="$(cat "${ZRAM_SYS}/comp_algorithm" 2>/dev/null)"
+		for algo in zstd lz4 lzo-rle lzo; do
+			case "$algos" in
+				*"$algo"*)
+					echo "$algo" > "${ZRAM_SYS}/comp_algorithm" 2>/dev/null || true
+					break
+					;;
+			esac
+		done
+	fi
+
+	echo "$ZRAM_BYTES" > "${ZRAM_SYS}/disksize" 2>/dev/null || return 0
+	mkswap "$ZRAM_DEV" >/dev/null 2>&1 || return 0
+	swapon -p 100 "$ZRAM_DEV" 2>/dev/null || true
+}
+
+stop() {
+	grep -q "$ZRAM_DEV" /proc/swaps 2>/dev/null && swapoff "$ZRAM_DEV" 2>/dev/null || true
+	[ -w "${ZRAM_SYS}/reset" ] && echo 1 > "${ZRAM_SYS}/reset" 2>/dev/null || true
+}

@@ -13,6 +13,10 @@ pub fn get(key: &str) -> Option<String> {
     }
 }
 
+pub fn get_or_default(key: &str, default: &str) -> String {
+    get(key).unwrap_or_else(|| default.to_string())
+}
+
 pub fn set(key: &str, value: &str) -> bool {
     let kv = format!("{key}={value}");
     Command::new("uci")
@@ -45,6 +49,7 @@ pub fn get_gpio14_mode() -> String {
     match get("system.@system[0].gpio14_mode").as_deref() {
         Some("usb_5v") => "usb_5v".to_string(),
         Some("fan_auto") => "fan_auto".to_string(),
+        Some("pwm_auto") => "pwm_auto".to_string(),
         _ => "off".to_string(),
     }
 }

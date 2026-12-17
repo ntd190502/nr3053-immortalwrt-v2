@@ -1,6 +1,8 @@
 mod critlog;
+mod dnswatch;
 mod gpio;
 mod logguard;
+mod monitor;
 mod netlink;
 mod tune;
 mod uci;
@@ -32,23 +34,21 @@ fn install_signal_handlers() {
 fn run_daemon() {
     install_signal_handlers();
 
-    // Apply initial silicon, HNAT/turboacc, LED, IRQ, RPS/XPS tuning
+    // Apply initial silicon, HNAT/HQoS/WARP/CAKE, LED, IRQ, RPS/XPS tuning
     tune::apply_all(true);
 
     let crit_thread = thread::spawn(|| critlog::run_critlog(&SHUTDOWN));
     let guard_thread = thread::spawn(|| logguard::run_logguard(&SHUTDOWN));
     let nl_thread = thread::spawn(|| netlink::run_listener(&SHUTDOWN));
+    let dns_thread = thread::spawn(|| dnswatch::run_watchdog(&SHUTDOWN));
+    let mon_thread = thread::spawn(|| monitor::run_monitor(&SHUTDOWN));
 
-    // Main thread owns GPIO 14 lifecycle and cleans it up on SIGTERM/SIGINT
+    // Main thread owns GPIO14/PWM fan + Thermal Guardian lifecycle
     let gpio_mode = uci::get_gpio14_mode();
-    gpio::run_mode(&gpio_mode, &SHUTDOWN);
+    gpio::run_mode(&gpio_mode, &SHUTDOWN, true);
 
-    if gpio_mode == "off" {
-        while !SHUTDOWN.load(Ordering::Relaxed) {
-            thread::sleep(std::time::Duration::from_millis(500));
-        }
-    }
-
+    let _ = mon_thread.join();
+    let _ = dns_thread.join();
     let _ = nl_thread.join();
     let _ = guard_thread.join();
     let _ = crit_thread.join();
@@ -62,7 +62,7 @@ fn main() {
         .and_then(|n| n.to_str())
         .unwrap_or("nr3053d");
 
-    // Multi-call symlink dispatch for backwards compatibility with v1 CLI paths
+    // Multi-call symlink dispatch for backwards compatibility with v1/v2 CLI paths
     match prog {
         "nr3053-role" => {
             let cmd = args.get(1).map(String::as_str).unwrap_or("status");
@@ -88,7 +88,7 @@ fn main() {
         "gpio14-ctl" => {
             install_signal_handlers();
             let mode = args.get(1).cloned().unwrap_or_else(uci::get_gpio14_mode);
-            gpio::run_mode(&mode, &SHUTDOWN);
+            gpio::run_mode(&mode, &SHUTDOWN, false);
             return;
         }
         _ => {}
@@ -115,16 +115,18 @@ fn main() {
             }
         }
         "status" => tune::print_status(),
+        "health" => monitor::print_health(),
+        "alert-test" => monitor::alert_test(),
         "gpio" => {
             install_signal_handlers();
             let mode = args.get(2).cloned().unwrap_or_else(uci::get_gpio14_mode);
-            gpio::run_mode(&mode, &SHUTDOWN);
+            gpio::run_mode(&mode, &SHUTDOWN, false);
         }
         "stealth-toggle" => tune::toggle_stealth_led(),
         "snapshot" => tune::write_manual_snapshot(),
         _ => {
             eprintln!(
-                "Usage: nr3053d [daemon|tune|role <router|ap|status>|status|gpio <off|usb_5v|fan_auto>|stealth-toggle|snapshot]"
+                "Usage: nr3053d [daemon|tune|role <router|ap|status>|status|health|alert-test|gpio <off|usb_5v|fan_auto|pwm_auto>|stealth-toggle|snapshot]"
             );
             std::process::exit(1);
         }

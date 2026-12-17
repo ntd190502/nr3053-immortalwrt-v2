@@ -51,6 +51,10 @@ FORBIDDEN_EXACT = {
     "CONFIG_PACKAGE_libopenssl-afalg_sync",
     "CONFIG_PACKAGE_kmod-cryptodev",
     "CONFIG_PACKAGE_mtk-smp",
+    "CONFIG_PACKAGE_wpad-openssl",
+    "CONFIG_PACKAGE_wpad-basic-mbedtls",
+    "CONFIG_PACKAGE_urngd",
+    "CONFIG_PACKAGE_luci-compat",
     # Keep these strictly as =m from overlay, never forced =y by upstream
     "CONFIG_PACKAGE_kmod-tun",
     "CONFIG_PACKAGE_kmod-nft-tproxy",

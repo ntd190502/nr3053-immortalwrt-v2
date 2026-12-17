@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::{gpio, uci};
 
 const HNAT_DIR: &str = "/sys/kernel/debug/hnat";
+const WARP_CONF: &str = "/proc/warp_ctrl/conf";
 const WARP_STAT: &str = "/proc/warp_ctrl/warp0/stat";
 const SNAPSHOT_DIR: &str = "/etc/critical_logs";
 const SNAPSHOT_FILE: &str = "/etc/critical_logs/manual-snapshot.log";
@@ -42,7 +43,6 @@ fn is_tunable_netdev(name: &str) -> bool {
 }
 
 fn is_rps_target(name: &str) -> bool {
-    // Skip virtual bridge br-lan RX queue; apply only to physical, wireless, tunnel, and isolated bridge
     if name == "eth0" || name == "br-home" {
         return true;
     }
@@ -85,7 +85,7 @@ pub fn apply_leds(stealth: bool) {
     }
 }
 
-fn apply_ethtool_tuning() {
+fn apply_ethtool_and_cake() {
     let entries = match fs::read_dir("/sys/class/net") {
         Ok(e) => e,
         Err(_) => return,
@@ -106,6 +106,22 @@ fn apply_ethtool_tuning() {
                 "off",
             ])
             .output();
+
+        // Hybrid QoS: WireGuard runs on CPU (outside HNAT), so attach CAKE directly on wg*
+        if name.starts_with("wg") {
+            let _ = Command::new("tc")
+                .args([
+                    "qdisc",
+                    "replace",
+                    "dev",
+                    &name,
+                    "root",
+                    "cake",
+                    "diffserv4",
+                    "ack-filter",
+                ])
+                .output();
+        }
     }
 
     for swp in ["wan", "lan1", "lan2", "lan3"] {
@@ -120,6 +136,24 @@ fn apply_ethtool_tuning() {
                     .output();
             }
         }
+    }
+}
+
+fn apply_warp_dynamic_bm() {
+    let Ok(conf) = fs::read_to_string(WARP_CONF) else {
+        return;
+    };
+    if conf.contains("Dynamic TXBM enabled: False") {
+        write_if_exists(WARP_CONF, "0:0:0=1\n");
+    }
+    if conf.contains("Dynamic RXBM enabled: False") {
+        write_if_exists(WARP_CONF, "0:1:0=1\n");
+    }
+}
+
+fn apply_bridge_snooping() {
+    for br in ["br-lan", "br-home"] {
+        write_if_exists(&format!("/sys/class/net/{br}/bridge/multicast_snooping"), "1\n");
     }
 }
 
@@ -154,6 +188,7 @@ fn apply_hnat(role: &str, force_settings: bool) {
         if cur_hook != "disabled" && cur_hook != "0" {
             write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "0\n");
         }
+        write_if_exists(&format!("{HNAT_DIR}/qos_toggle"), "0\n");
         return;
     }
 
@@ -177,6 +212,9 @@ fn apply_hnat(role: &str, force_settings: bool) {
     if force_settings || reapplied {
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "1 5\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "7 0\n");
+        if uci::get("mtkhqos.global.hqos").as_deref() == Some("1") {
+            let _ = Command::new("/etc/init.d/mtkhqos").arg("restart").output();
+        }
     }
 }
 
@@ -269,7 +307,6 @@ fn apply_rps_xps() {
         }
     }
 
-    // Split MT7981 64 QDMA hardware TX queues evenly across CPU0 (0..31) and CPU1 (32..63)
     let eth0_q = Path::new("/sys/class/net/eth0/queues");
     if eth0_q.is_dir() {
         for q in 0..64u32 {
@@ -287,20 +324,24 @@ pub fn apply_all(sync_uci: bool) {
     let stealth = uci::get_stealth_led();
 
     write_if_exists(WARP_STAT, "0\n");
+    apply_warp_dynamic_bm();
+    apply_bridge_snooping();
     apply_leds(stealth);
     if sync_uci {
         sync_turboacc_uci(&role);
     }
     apply_hnat(&role, true);
-    apply_ethtool_tuning();
+    apply_ethtool_and_cake();
     apply_irq_affinity(&role);
     apply_rps_xps();
 }
 
 pub fn apply_dynamic_netdev_tuning() {
     let role = uci::get_role();
+    apply_warp_dynamic_bm();
+    apply_bridge_snooping();
     apply_hnat(&role, false);
-    apply_ethtool_tuning();
+    apply_ethtool_and_cake();
     apply_irq_affinity(&role);
     apply_rps_xps();
 }
@@ -373,7 +414,6 @@ pub fn write_manual_snapshot() {
         let _ = writeln!(f, "{dmesg_tail}\n");
     }
 
-    // 3 true visible blinks on green LED (300ms ON, 300ms OFF)
     let green = "/sys/class/leds/green:status";
     if Path::new(green).is_dir() {
         write_if_exists(&format!("{green}/trigger"), "none\n");
@@ -387,7 +427,7 @@ pub fn write_manual_snapshot() {
     apply_leds(uci::get_stealth_led());
 }
 
-fn read_mem_available_mb() -> String {
+pub fn read_mem_available_mb() -> String {
     let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {
         return "unknown".to_string();
     };
@@ -403,11 +443,29 @@ fn read_mem_available_mb() -> String {
     "unknown".to_string()
 }
 
+pub fn read_ppe0_bound() -> u64 {
+    let Ok(stats) = fs::read_to_string(format!("{HNAT_DIR}/hnat_stats")) else {
+        return 0;
+    };
+    for line in stats.lines() {
+        if line.starts_with("PPE0:") {
+            if let Some(idx) = line.find("BIND state num=") {
+                let tail = &line[idx + "BIND state num=".len()..];
+                if let Ok(val) = tail.trim().parse::<u64>() {
+                    return val;
+                }
+            }
+        }
+    }
+    0
+}
+
 pub fn print_status() {
     let role = uci::get_role();
     let stealth = if uci::get_stealth_led() { "1" } else { "0" };
     let gpio14 = uci::get_gpio14_mode();
-    let turboacc_fp = uci::get("turboacc.config.fastpath").unwrap_or_else(|| "none".to_string());
+    let turboacc_fp = uci::get_or_default("turboacc.config.fastpath", "none");
+    let hqos = uci::get_or_default("mtkhqos.global.hqos", "0");
     let hnat = {
         let v = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
         if v.is_empty() {
@@ -416,15 +474,40 @@ pub fn print_status() {
             v
         }
     };
+    let ppe0 = read_ppe0_bound();
+    let warp_dyn = fs::read_to_string(WARP_CONF)
+        .map(|s| s.contains("Dynamic TXBM enabled: True"))
+        .unwrap_or(false);
+    let max_ec = read_first_line("/sys/class/ubi/ubi0/max_ec");
+    let bad_peb = read_first_line("/sys/class/ubi/ubi0/bad_peb_count");
     let temp_c = gpio::read_temp_mc() / 1000;
     let mem_avail = read_mem_available_mb();
+    let zram = fs::read_to_string("/proc/swaps")
+        .ok()
+        .and_then(|s| {
+            s.lines().find(|l| l.contains("zram")).map(|l| {
+                let cols: Vec<&str> = l.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    format!("{} / {} KB", cols[3], cols[2])
+                } else {
+                    "active".to_string()
+                }
+            })
+        })
+        .unwrap_or_else(|| "off".to_string());
 
     println!("NR3053 Role     : {role}");
-    println!("HNAT hook_toggle: {hnat}");
+    println!("HNAT hook_toggle: {hnat} (PPE0 BIND={ppe0}, HQoS={hqos})");
+    println!(
+        "WARP DynBM      : {}",
+        if warp_dyn { "enabled" } else { "disabled" }
+    );
     println!("TurboACC path   : {turboacc_fp}");
     println!("Stealth LED     : {stealth}");
-    println!("GPIO14 mode     : {gpio14}");
+    println!("GPIO14/Fan mode : {gpio14}");
     println!("SoC Temp        : {temp_c} C");
+    println!("NAND Wear       : max_ec={max_ec} bad_peb={bad_peb}");
+    println!("ZRAM Swap       : {zram}");
     println!("RAM Available   : {mem_avail}");
 }
 

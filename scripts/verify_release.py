@@ -29,6 +29,8 @@ REQUIRED_MANIFEST_PKGS = [
     "kmod-usb-storage",
     "kmod-usb-storage-uas",
     "kmod-tcp-bbr",
+    "kmod-sched-cake",
+    "kmod-zram",
     "uboot-envtools",
     "ethtool",
     "luci-app-mtwifi-cfg",
@@ -59,6 +61,10 @@ FORBIDDEN_MANIFEST_PKGS = [
     "libopenssl-afalg_sync",
     "kmod-cryptodev",
     "mtk-smp",
+    "wpad-openssl",
+    "wpad-basic-mbedtls",
+    "urngd",
+    "luci-compat",
 ]
 
 APK_FEED_URL = (
