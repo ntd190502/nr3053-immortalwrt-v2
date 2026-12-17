@@ -182,6 +182,11 @@ fn sync_turboacc_uci(role: &str) {
     }
 }
 
+fn hqos_uci_enabled() -> bool {
+    let val = uci::get("mtkhqos.global.hqos").or_else(|| uci::get("mtkhqos.@global[0].hqos"));
+    val.as_deref() == Some("1")
+}
+
 fn apply_hnat(role: &str, force_settings: bool) {
     if !Path::new(HNAT_DIR).is_dir() {
         return;
@@ -215,7 +220,7 @@ fn apply_hnat(role: &str, force_settings: bool) {
     if force_settings || reapplied {
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "1 5\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "7 0\n");
-        if uci::get("mtkhqos.global.hqos").as_deref() == Some("1") {
+        if hqos_uci_enabled() {
             let _ = Command::new("/etc/init.d/mtkhqos").arg("restart").output();
         }
     }
@@ -468,7 +473,16 @@ pub fn print_status() {
     let stealth = if uci::get_stealth_led() { "1" } else { "0" };
     let gpio14 = uci::get_gpio14_mode();
     let turboacc_fp = uci::get_or_default("turboacc.config.fastpath", "none");
-    let hqos = uci::get_or_default("mtkhqos.global.hqos", "0");
+    let hqos = {
+        let live = read_first_line(&format!("{HNAT_DIR}/qos_toggle"));
+        if !live.is_empty() {
+            live
+        } else if hqos_uci_enabled() {
+            "1".to_string()
+        } else {
+            "0".to_string()
+        }
+    };
     let hnat = {
         let v = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
         if v.is_empty() {

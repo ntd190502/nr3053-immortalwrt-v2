@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v3 Hybrid NR3053 (Aurora + Rust nr3053d)
+name: Build ImmortalWrt 25.12 v3.1 Hybrid NR3053 (Aurora + Rust nr3053d)
 
 on:
   workflow_dispatch:
@@ -171,6 +171,35 @@ jobs:
           mk.write_text(txt, encoding="utf-8")
           PY
 
+          # Fix upstream mtkhqos anonymous section + mtwifi-cfg TWT/IGMP Snooping defaults
+          python3 - <<'PY'
+          from pathlib import Path
+
+          patches = [
+              (
+                  Path("immortalwrt/package/mtk/applications/mtkhqos_util/files/mtkhqos.config"),
+                  "config 'global'",
+                  "config global 'global'",
+              ),
+              (
+                  Path("immortalwrt/package/mtk/applications/mtwifi-cfg-ucode/files/lib/wifi/mtwifi.uc"),
+                  '"mu_beamformer": 1,',
+                  '"mu_beamformer": 1,\n        "twt": "1",',
+              ),
+              (
+                  Path("immortalwrt/package/mtk/applications/mtwifi-cfg-ucode/files/usr/share/schema/mtwifi/dat-defs.json"),
+                  '"IgmpSnEnable": "0",',
+                  '"IgmpSnEnable": "1",',
+              ),
+          ]
+          for path, old, new in patches:
+              txt = path.read_text(encoding="utf-8")
+              if txt.count(old) != 1:
+                  raise SystemExit(f"Expected 1 occurrence of {old!r} in {path}, found {txt.count(old)}")
+              path.write_text(txt.replace(old, new, 1), encoding="utf-8")
+              print(f"Patched {path}")
+          PY
+
           # Copy unlocked DTS (USB 3.0/2.0 + Ramoops + &hnat single-GMAC + sdmc,nr3053)
           cp -f dts/mt7981b-viettel-nr3053.dts immortalwrt/target/linux/mediatek/dts-ext/mt7981b-viettel-nr3053.dts
 
@@ -205,6 +234,9 @@ jobs:
           grep -Fxq "CONFIG_PACKAGE_kmod-usb3=y" .config
           grep -Fxq "CONFIG_PACKAGE_kmod-sched-cake=y" .config
           grep -Fxq "CONFIG_PACKAGE_kmod-zram=y" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-lib-zstd=y" .config
+          grep -Fxq "CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y" .config
+          grep -Fxq "CONFIG_KERNEL_ZRAM_DEF_COMP_ZSTD=y" .config
           grep -Fxq "CONFIG_PACKAGE_kmod-wireguard=m" .config
           ! grep -Fq "CONFIG_PACKAGE_wpad-openssl=y" .config
           ! grep -Fq "CONFIG_PACKAGE_urngd=y" .config
@@ -245,6 +277,11 @@ jobs:
           set -euo pipefail
           rm -rf dist
           mkdir -p dist
+
+          KCFG="$(find immortalwrt/build_dir -maxdepth 4 -path '*/linux-mediatek_filogic/linux-*/.config' | head -n 1)"
+          test -n "${KCFG}"
+          grep -Fxq "CONFIG_ZRAM_BACKEND_ZSTD=y" "${KCFG}"
+          grep -Fxq "CONFIG_ZRAM_DEF_COMP_ZSTD=y" "${KCFG}"
 
           cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-sysupgrade.itb dist/
           cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-initramfs-recovery.itb dist/
@@ -301,8 +338,8 @@ jobs:
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v3-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v3 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v3.1-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v3.1 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

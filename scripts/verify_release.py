@@ -31,6 +31,7 @@ REQUIRED_MANIFEST_PKGS = [
     "kmod-tcp-bbr",
     "kmod-sched-cake",
     "kmod-zram",
+    "kmod-lib-zstd",
     "uboot-envtools",
     "ethtool",
     "luci-app-mtwifi-cfg",
