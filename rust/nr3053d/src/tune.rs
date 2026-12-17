@@ -153,7 +153,10 @@ fn apply_warp_dynamic_bm() {
 
 fn apply_bridge_snooping() {
     for br in ["br-lan", "br-home"] {
-        write_if_exists(&format!("/sys/class/net/{br}/bridge/multicast_snooping"), "1\n");
+        write_if_exists(
+            &format!("/sys/class/net/{br}/bridge/multicast_snooping"),
+            "1\n",
+        );
     }
 }
 
