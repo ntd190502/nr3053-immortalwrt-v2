@@ -255,10 +255,8 @@ pub fn run_critlog(shutdown: &AtomicBool) {
                         last_body.push_str(body);
 
                         rotate_if_needed();
-                        if let Ok(mut f) = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(CRIT_FILE)
+                        if let Ok(mut f) =
+                            OpenOptions::new().create(true).append(true).open(CRIT_FILE)
                         {
                             if suppressed > 0 {
                                 let _ = writeln!(
@@ -343,9 +341,21 @@ mod tests {
         let mut wd = WatchdogTracker::new();
         assert_eq!(wd.record(t0), WatchdogAction::None);
         assert_eq!(wd.record(t0 + Duration::from_secs(5)), WatchdogAction::None);
-        assert_eq!(wd.record(t0 + Duration::from_secs(10)), WatchdogAction::Stage1LinkReset);
-        assert_eq!(wd.record(t0 + Duration::from_secs(20)), WatchdogAction::None);
-        assert_eq!(wd.record(t0 + Duration::from_secs(25)), WatchdogAction::None);
-        assert_eq!(wd.record(t0 + Duration::from_secs(30)), WatchdogAction::Stage2Reboot);
+        assert_eq!(
+            wd.record(t0 + Duration::from_secs(10)),
+            WatchdogAction::Stage1LinkReset
+        );
+        assert_eq!(
+            wd.record(t0 + Duration::from_secs(20)),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            wd.record(t0 + Duration::from_secs(25)),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            wd.record(t0 + Duration::from_secs(30)),
+            WatchdogAction::Stage2Reboot
+        );
     }
 }
