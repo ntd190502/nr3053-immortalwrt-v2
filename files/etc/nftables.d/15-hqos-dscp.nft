@@ -1,9 +1,0 @@
-chain hqos_dscp_mark {
-	type filter hook postrouting priority mangle; policy accept;
-	meta l4proto { tcp, udp } th dport 53 meta mark set 6
-	tcp dport 22 meta mark set 6
-	udp dport 51820 meta mark set 6
-	meta l4proto { icmp, ipv6-icmp } meta mark set 6
-	ip dscp { ef, cs6, cs5 } meta mark set 6
-	ip6 dscp { ef, cs6, cs5 } meta mark set 6
-}

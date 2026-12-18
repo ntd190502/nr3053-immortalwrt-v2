@@ -237,9 +237,6 @@ fn apply_hnat(role: &str, force_settings: bool) {
     if force_settings || reapplied {
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "1 5\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "7 0\n");
-        if hqos_uci_enabled() {
-            let _ = Command::new("/etc/init.d/mtkhqos").arg("restart").output();
-        }
     }
 }
 

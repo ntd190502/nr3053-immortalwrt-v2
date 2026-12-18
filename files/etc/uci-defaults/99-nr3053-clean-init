@@ -45,7 +45,7 @@ if uci -q get turboacc.config >/dev/null 2>&1; then
 	uci commit turboacc
 fi
 
-# 5. Fix upstream mtkhqos anonymous section bug & enable Hybrid MTK Hardware HQoS
+# 5. Fix upstream mtkhqos anonymous section bug; keep hnat=1 & hqos=0 (mtkhqos QDMA shaper stalls eth0 TXQ on MT7981B 6.12)
 if ! uci -q get mtkhqos.global >/dev/null 2>&1 && uci -q get mtkhqos.@global[0] >/dev/null 2>&1; then
 	uci rename mtkhqos.@global[0]=global
 fi
@@ -53,19 +53,12 @@ if uci -q get mtkhqos.global >/dev/null 2>&1; then
 	role="$(uci -q get system.@system[0].nr3053_role)"
 	if [ "$role" = "ap" ]; then
 		uci set mtkhqos.global.hnat='0'
-		uci set mtkhqos.global.hqos='0'
-		uci set mtkhqos.global.sch0_enable='0'
-		uci set mtkhqos.global.sch1_enable='0'
 	else
 		uci set mtkhqos.global.hnat='1'
-		uci set mtkhqos.global.hqos='1'
-		uci set mtkhqos.global.sch0_enable='1'
-		uci set mtkhqos.global.sch0_mode='0'
-		uci set mtkhqos.global.sch0_bw='1000000'
-		uci set mtkhqos.global.sch1_enable='1'
-		uci set mtkhqos.global.sch1_mode='0'
-		uci set mtkhqos.global.sch1_bw='1000000'
 	fi
+	uci set mtkhqos.global.hqos='0'
+	uci set mtkhqos.global.sch0_enable='0'
+	uci set mtkhqos.global.sch1_enable='0'
 	uci commit mtkhqos
 fi
 
