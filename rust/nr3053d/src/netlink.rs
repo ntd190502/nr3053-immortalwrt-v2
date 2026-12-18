@@ -8,6 +8,22 @@ use crate::tune;
 const RTMGRP_LINK: u32 = 1;
 const DEBOUNCE: Duration = Duration::from_millis(1500);
 
+fn drain_netlink(fd: libc::c_int, buf: &mut [u8]) {
+    loop {
+        let n = unsafe {
+            libc::recv(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
 pub fn run_listener(shutdown: &AtomicBool) {
     let fd = unsafe {
         libc::socket(
@@ -67,6 +83,7 @@ pub fn run_listener(shutdown: &AtomicBool) {
             if since.elapsed() >= DEBOUNCE {
                 pending_since = None;
                 tune::apply_dynamic_netdev_tuning();
+                drain_netlink(fd, &mut buf);
             }
         } else {
             // Brief yield only when idle timeout hit
@@ -77,6 +94,7 @@ pub fn run_listener(shutdown: &AtomicBool) {
             if since.elapsed() >= DEBOUNCE {
                 pending_since = None;
                 tune::apply_dynamic_netdev_tuning();
+                drain_netlink(fd, &mut buf);
             }
         }
     }

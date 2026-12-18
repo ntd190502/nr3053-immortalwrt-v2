@@ -109,18 +109,25 @@ fn apply_ethtool_and_cake() {
 
         // Hybrid QoS: WireGuard runs on CPU (outside HNAT), so attach CAKE directly on wg*
         if name.starts_with("wg") {
-            let _ = Command::new("tc")
-                .args([
-                    "qdisc",
-                    "replace",
-                    "dev",
-                    &name,
-                    "root",
-                    "cake",
-                    "diffserv4",
-                    "ack-filter",
-                ])
-                .output();
+            let has_cake = Command::new("tc")
+                .args(["qdisc", "show", "dev", &name])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("qdisc cake"))
+                .unwrap_or(false);
+            if !has_cake {
+                let _ = Command::new("tc")
+                    .args([
+                        "qdisc",
+                        "replace",
+                        "dev",
+                        &name,
+                        "root",
+                        "cake",
+                        "diffserv4",
+                        "ack-filter",
+                    ])
+                    .output();
+            }
         }
     }
 
@@ -139,24 +146,34 @@ fn apply_ethtool_and_cake() {
     }
 }
 
+fn warp0_section(conf: &str) -> &str {
+    let start = conf.find("[ S/W settings for warp0 ]").unwrap_or(0);
+    let tail = &conf[start..];
+    match tail.find("[ S/W settings for warp1 ]") {
+        Some(end) => &tail[..end],
+        None => tail,
+    }
+}
+
 fn apply_warp_dynamic_bm() {
     let Ok(conf) = fs::read_to_string(WARP_CONF) else {
         return;
     };
-    if conf.contains("Dynamic TXBM enabled: False") {
+    let w0 = warp0_section(&conf);
+    if w0.contains("Dynamic TXBM enabled: False") {
         write_if_exists(WARP_CONF, "0:0:0=1\n");
     }
-    if conf.contains("Dynamic RXBM enabled: False") {
+    if w0.contains("Dynamic RXBM enabled: False") {
         write_if_exists(WARP_CONF, "0:1:0=1\n");
     }
 }
 
 fn apply_bridge_snooping() {
     for br in ["br-lan", "br-home"] {
-        write_if_exists(
-            &format!("/sys/class/net/{br}/bridge/multicast_snooping"),
-            "1\n",
-        );
+        let path = format!("/sys/class/net/{br}/bridge/multicast_snooping");
+        if Path::new(&path).exists() && read_first_line(&path) != "1" {
+            let _ = fs::write(&path, "1\n");
+        }
     }
 }
 
@@ -493,7 +510,7 @@ pub fn print_status() {
     };
     let ppe0 = read_ppe0_bound();
     let warp_dyn = fs::read_to_string(WARP_CONF)
-        .map(|s| s.contains("Dynamic TXBM enabled: True"))
+        .map(|s| warp0_section(&s).contains("Dynamic TXBM enabled: True"))
         .unwrap_or(false);
     let max_ec = read_first_line("/sys/class/ubi/ubi0/max_ec");
     let bad_peb = read_first_line("/sys/class/ubi/ubi0/bad_peb_count");
@@ -574,5 +591,21 @@ mod tests {
         assert_eq!(first_line_trimmed("eth0\ng_ppdev=eth0\n"), "eth0");
         assert_eq!(first_line_trimmed("enabled\n"), "enabled");
         assert_eq!(first_line_trimmed(""), "");
+    }
+
+    #[test]
+    fn warp0_section_ignores_virtual_warp1() {
+        let sample = "\
+[ S/W settings for warp0 ]
+\tDynamic TXBM enabled: True
+\tDynamic RXBM enabled: True
+[ S/W settings for warp1 ]
+\tDynamic TXBM enabled: False
+\tDynamic RXBM enabled: False
+";
+        let w0 = warp0_section(sample);
+        assert!(w0.contains("Dynamic TXBM enabled: True"));
+        assert!(!w0.contains("Dynamic TXBM enabled: False"));
+        assert!(!w0.contains("Dynamic RXBM enabled: False"));
     }
 }

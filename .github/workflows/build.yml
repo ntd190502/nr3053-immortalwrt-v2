@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v3.1 Hybrid NR3053 (Aurora + Rust nr3053d)
+name: Build ImmortalWrt 25.12 v3.2 Hybrid NR3053 (Aurora + Rust nr3053d)
 
 on:
   workflow_dispatch:
@@ -338,8 +338,8 @@ jobs:
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v3.1-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v3.1 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v3.2-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v3.2 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

@@ -19,25 +19,38 @@ harvest_pstore() {
 		mount -t pstore pstore /sys/fs/pstore 2>/dev/null || return 0
 	fi
 	found=0
+	has_crash=0
 	for f in /sys/fs/pstore/*; do
 		[ -f "$f" ] || continue
 		found=1
-		break
+		case "${f##*/}" in
+			dmesg-ramoops-*)
+				has_crash=1
+				;;
+			*)
+				grep -qE 'Kernel panic|Oops:|BUG:|Out of memory|oom-killer|Watchdog|Call trace:' "$f" 2>/dev/null && has_crash=1
+				;;
+		esac
 	done
 	[ "$found" -eq 1 ] || return 0
 
-	mkdir -p "$CRIT_DIR"
-	rotate_crit_if_needed
-	{
-		printf '=== PSTORE CRASH HARVEST (%s) ===\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown)"
-		for f in /sys/fs/pstore/*; do
-			[ -f "$f" ] || continue
-			printf -- '--- %s ---\n' "${f##*/}"
-			tail -c 32768 "$f" 2>/dev/null || cat "$f" 2>/dev/null || true
-			printf '\n'
-			rm -f "$f" 2>/dev/null || true
-		done
-	} >> "$CRIT_FILE"
+	if [ "$has_crash" -eq 1 ]; then
+		mkdir -p "$CRIT_DIR"
+		rotate_crit_if_needed
+		{
+			printf '=== PSTORE CRASH HARVEST (%s) ===\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown)"
+			for f in /sys/fs/pstore/*; do
+				[ -f "$f" ] || continue
+				printf -- '--- %s ---\n' "${f##*/}"
+				tail -c 32768 "$f" 2>/dev/null || cat "$f" 2>/dev/null || true
+				printf '\n'
+			done
+		} >> "$CRIT_FILE"
+	fi
+
+	for f in /sys/fs/pstore/*; do
+		[ -f "$f" ] && rm -f "$f" 2>/dev/null || true
+	done
 }
 
 start() {
