@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{gpio, tune};
+use crate::{critlog, gpio, tune};
 
 const ENV_PATH: &str = "/etc/temp_alert.env";
 const HEALTH_JSON_PATH: &str = "/tmp/nr3053_health.json";
@@ -277,6 +277,7 @@ pub fn run_monitor(shutdown: &AtomicBool) {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        critlog::clear_watchdog_guard_if_healthy();
         let temp_c = gpio::read_temp_mc() as f64 / 1000.0;
         let (mem_free, mem_total) = read_mem_mb();
         let ppe0 = tune::read_ppe0_bound();

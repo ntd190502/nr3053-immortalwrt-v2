@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -12,6 +13,12 @@ const MAX_BYTES: u64 = 524_288;
 
 const BUCKET_BURST: u32 = 20;
 const REFILL_INTERVAL: Duration = Duration::from_secs(2);
+const WATCHDOG_GUARD_FILE: &str = "/etc/critical_logs/.watchdog_rebooted";
+const WATCHDOG_WINDOW: Duration = Duration::from_secs(60);
+const WATCHDOG_STAGE1_HITS: usize = 3;
+const WATCHDOG_STAGE2_COOLDOWN: Duration = Duration::from_secs(90);
+const WATCHDOG_MIN_UPTIME_SECS: f64 = 120.0;
+const WATCHDOG_HEALTHY_CLEAR_SECS: f64 = 600.0;
 
 struct RateLimiter {
     tokens: u32,
@@ -87,6 +94,7 @@ pub fn is_critical_line(line: &str) -> bool {
         || (line.contains("overlayfs:") && line.contains("error"))
         || (line.contains("thermal") && (line.contains("critical") || line.contains("hot")))
         || line.contains("in a crash loop")
+        || line.contains("NETDEV WATCHDOG")
         || (line.contains("watchdog") && (line.contains("reset") || line.contains("timeout")))
 }
 
@@ -98,10 +106,114 @@ fn rotate_if_needed() {
     }
 }
 
+pub fn is_eth_watchdog_line(line: &str) -> bool {
+    line.contains("NETDEV WATCHDOG") && (line.contains("eth0") || line.contains("mtk_soc_eth"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogAction {
+    None,
+    Stage1LinkReset,
+    Stage2Reboot,
+}
+
+struct WatchdogTracker {
+    hits: Vec<Instant>,
+    stage1_at: Option<Instant>,
+}
+
+impl WatchdogTracker {
+    fn new() -> Self {
+        Self {
+            hits: Vec::new(),
+            stage1_at: None,
+        }
+    }
+
+    fn record(&mut self, now: Instant) -> WatchdogAction {
+        self.hits
+            .retain(|t| now.saturating_duration_since(*t) <= WATCHDOG_WINDOW);
+        self.hits.push(now);
+        if self.hits.len() < WATCHDOG_STAGE1_HITS {
+            return WatchdogAction::None;
+        }
+        self.hits.clear();
+
+        if self
+            .stage1_at
+            .is_some_and(|s1| now.saturating_duration_since(s1) <= WATCHDOG_STAGE2_COOLDOWN)
+        {
+            self.stage1_at = None;
+            return WatchdogAction::Stage2Reboot;
+        }
+        self.stage1_at = Some(now);
+        WatchdogAction::Stage1LinkReset
+    }
+}
+
+fn read_uptime_secs() -> f64 {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+pub fn clear_watchdog_guard_if_healthy() {
+    if Path::new(WATCHDOG_GUARD_FILE).exists() && read_uptime_secs() >= WATCHDOG_HEALTHY_CLEAR_SECS
+    {
+        let _ = fs::remove_file(WATCHDOG_GUARD_FILE);
+    }
+}
+
+fn append_crit_note(msg: &str) {
+    let _ = fs::create_dir_all(CRIT_DIR);
+    rotate_if_needed();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(CRIT_FILE) {
+        let _ = writeln!(f, "nr3053d: {msg}");
+    }
+    let _ = Command::new("logger")
+        .args(["-p", "kern.crit", "-t", "nr3053d", msg])
+        .status();
+}
+
+fn execute_watchdog_action(action: WatchdogAction) {
+    match action {
+        WatchdogAction::None => {}
+        WatchdogAction::Stage1LinkReset => {
+            append_crit_note("ETH0 WATCHDOG (stage 1): resetting eth0 & reloading network");
+            let _ = Command::new("ip")
+                .args(["link", "set", "eth0", "down"])
+                .status();
+            thread::sleep(Duration::from_secs(1));
+            let _ = Command::new("ip")
+                .args(["link", "set", "eth0", "up"])
+                .status();
+            thread::sleep(Duration::from_secs(1));
+            let _ = Command::new("/etc/init.d/network").arg("reload").status();
+        }
+        WatchdogAction::Stage2Reboot => {
+            if read_uptime_secs() < WATCHDOG_MIN_UPTIME_SECS {
+                append_crit_note("ETH0 WATCHDOG (stage 2 skipped): uptime < 120s guard");
+                return;
+            }
+            if Path::new(WATCHDOG_GUARD_FILE).exists() {
+                append_crit_note("ETH0 WATCHDOG (stage 2 halted): reboot guard active");
+                return;
+            }
+            let _ = fs::create_dir_all(CRIT_DIR);
+            let _ = fs::write(WATCHDOG_GUARD_FILE, "1\n");
+            append_crit_note("ETH0 WATCHDOG (stage 2): link reset failed -> rebooting");
+            let _ = Command::new("sync").status();
+            let _ = Command::new("reboot").status();
+        }
+    }
+}
+
 pub fn run_critlog(shutdown: &AtomicBool) {
     let _ = fs::create_dir_all(CRIT_DIR);
     let mut last_body = String::new();
     let mut limiter = RateLimiter::new(Instant::now());
+    let mut wd = WatchdogTracker::new();
 
     while !shutdown.load(Ordering::Relaxed) {
         let mut child = match Command::new("logread")
@@ -129,27 +241,36 @@ pub fn run_critlog(shutdown: &AtomicBool) {
                 if !is_critical_line(&line) {
                     continue;
                 }
+                let now = Instant::now();
+                let wd_action = if is_eth_watchdog_line(&line) {
+                    wd.record(now)
+                } else {
+                    WatchdogAction::None
+                };
                 let body = strip_syslog_timestamp(&line);
-                if body == last_body {
-                    continue;
-                }
-                let (allowed, suppressed) = limiter.allow(Instant::now());
-                if !allowed {
-                    continue;
-                }
-                last_body.clear();
-                last_body.push_str(body);
+                if body != last_body {
+                    let (allowed, suppressed) = limiter.allow(now);
+                    if allowed {
+                        last_body.clear();
+                        last_body.push_str(body);
 
-                rotate_if_needed();
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(CRIT_FILE) {
-                    if suppressed > 0 {
-                        let _ = writeln!(
-                            f,
-                            "nr3053d: suppressed {suppressed} critical log lines (rate-limit)"
-                        );
+                        rotate_if_needed();
+                        if let Ok(mut f) = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(CRIT_FILE)
+                        {
+                            if suppressed > 0 {
+                                let _ = writeln!(
+                                    f,
+                                    "nr3053d: suppressed {suppressed} critical log lines (rate-limit)"
+                                );
+                            }
+                            let _ = writeln!(f, "{line}");
+                        }
                     }
-                    let _ = writeln!(f, "{line}");
                 }
+                execute_watchdog_action(wd_action);
             }
         }
 
@@ -204,5 +325,27 @@ mod tests {
         assert_eq!(lim.allow(start), (false, 0));
         let later = start + REFILL_INTERVAL;
         assert_eq!(lim.allow(later), (true, 2));
+    }
+
+    #[test]
+    fn eth_watchdog_matcher_identifies_mtk_eth0() {
+        assert!(is_eth_watchdog_line(
+            "Fri Dec 18 14:32:55 2026 kern.crit kernel: mtk_soc_eth eth0: NETDEV WATCHDOG: transmit queue 3 timed out"
+        ));
+        assert!(!is_eth_watchdog_line(
+            "Fri Dec 18 14:32:55 2026 kern.crit kernel: ra0: NETDEV WATCHDOG: timed out"
+        ));
+    }
+
+    #[test]
+    fn watchdog_tracker_escalates_stage1_to_stage2() {
+        let t0 = Instant::now();
+        let mut wd = WatchdogTracker::new();
+        assert_eq!(wd.record(t0), WatchdogAction::None);
+        assert_eq!(wd.record(t0 + Duration::from_secs(5)), WatchdogAction::None);
+        assert_eq!(wd.record(t0 + Duration::from_secs(10)), WatchdogAction::Stage1LinkReset);
+        assert_eq!(wd.record(t0 + Duration::from_secs(20)), WatchdogAction::None);
+        assert_eq!(wd.record(t0 + Duration::from_secs(25)), WatchdogAction::None);
+        assert_eq!(wd.record(t0 + Duration::from_secs(30)), WatchdogAction::Stage2Reboot);
     }
 }

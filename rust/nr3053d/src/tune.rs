@@ -146,6 +146,34 @@ fn apply_ethtool_and_cake() {
     }
 }
 
+fn pause_enabled(output: &str) -> bool {
+    output.lines().any(|line| {
+        let t = line.trim();
+        t.ends_with("on")
+            && (t.starts_with("Autonegotiate:")
+                || t.starts_with("RX:")
+                || t.starts_with("TX:")
+                || t.starts_with("RX negotiated:")
+                || t.starts_with("TX negotiated:"))
+    })
+}
+
+fn apply_switch_pause_off() {
+    for swp in ["wan", "lan1", "lan2", "lan3"] {
+        if !Path::new(&format!("/sys/class/net/{swp}")).is_dir() {
+            continue;
+        }
+        if let Ok(out) = Command::new("ethtool").args(["-a", swp]).output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if pause_enabled(&txt) {
+                let _ = Command::new("ethtool")
+                    .args(["-A", swp, "autoneg", "off", "rx", "off", "tx", "off"])
+                    .output();
+            }
+        }
+    }
+}
+
 fn warp0_section(conf: &str) -> &str {
     let start = conf.find("[ S/W settings for warp0 ]").unwrap_or(0);
     let tail = &conf[start..];
@@ -354,6 +382,7 @@ pub fn apply_all(sync_uci: bool) {
     }
     apply_hnat(&role, true);
     apply_ethtool_and_cake();
+    apply_switch_pause_off();
     apply_irq_affinity(&role);
     apply_rps_xps();
 }
@@ -604,5 +633,25 @@ mod tests {
         assert!(w0.contains("Dynamic TXBM enabled: True"));
         assert!(!w0.contains("Dynamic TXBM enabled: False"));
         assert!(!w0.contains("Dynamic RXBM enabled: False"));
+    }
+
+    #[test]
+    fn pause_parser_detects_autoneg_and_negotiated() {
+        let on_sample = "\
+Pause parameters for wan:
+Autonegotiate:\ton
+RX:\t\toff
+TX:\t\toff
+RX negotiated:\ton
+TX negotiated:\ton
+";
+        assert!(pause_enabled(on_sample));
+        let off_sample = "\
+Pause parameters for wan:
+Autonegotiate:\toff
+RX:\t\toff
+TX:\t\toff
+";
+        assert!(!pause_enabled(off_sample));
     }
 }
