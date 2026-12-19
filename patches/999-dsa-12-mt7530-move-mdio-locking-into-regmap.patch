@@ -1,0 +1,324 @@
+From: NR3053 v3.5 <nr3053@local>
+Subject: [PATCH] net: dsa: mt7530: move MDIO bus locking into switch regmap
+
+Serialize all MT7530/MT7531 regmap accesses (including regmap_irq_thread
+status/ack/mask reads and writes) via regmap's .lock/.unlock callbacks
+backed by &priv->bus->mdio_lock, removing .disable_locking = true and
+mt7530_irq_mask_sync().
+
+To avoid recursive mdio_lock deadlocks, remove redundant mt7530_mutex_lock
+calls around regmap accessors, use atomic mt7530_rmw() in port_change_mtu(),
+and serialize MT7531_PHY_IAC indirect PHY sequences with a dedicated
+priv->phy_iac_mutex while preserving mt7530_nl.c exported symbols.
+---
+diff --git a/drivers/net/dsa/mt7530-mdio.c b/drivers/net/dsa/mt7530-mdio.c
+index b1f4128..0eab572 100644
+--- a/drivers/net/dsa/mt7530-mdio.c
++++ b/drivers/net/dsa/mt7530-mdio.c
+@@ -145,17 +145,10 @@ static const struct of_device_id mt7530_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mt7530_of_match);
+ 
+-static const struct regmap_config regmap_config = {
+-	.reg_bits = 16,
+-	.val_bits = 32,
+-	.reg_stride = 4,
+-	.max_register = MT7530_CREV,
+-	.disable_locking = true,
+-};
+-
+ static int
+ mt7530_probe(struct mdio_device *mdiodev)
+ {
++	struct regmap_config regmap_config = {};
+ 	struct mt7530_priv *priv;
+ 	struct device_node *dn;
+ 	int ret;
+@@ -209,6 +202,13 @@ mt7530_probe(struct mdio_device *mdiodev)
+ 			return PTR_ERR(priv->io_pwr);
+ 	}
+ 
++	regmap_config.reg_bits = 16;
++	regmap_config.val_bits = 32;
++	regmap_config.reg_stride = 4;
++	regmap_config.max_register = MT7530_CREV;
++	regmap_config.lock = mt7530_mdio_regmap_lock;
++	regmap_config.unlock = mt7530_mdio_regmap_unlock;
++	regmap_config.lock_arg = &priv->bus->mdio_lock;
+ 	priv->regmap = devm_regmap_init(priv->dev, &mt7530_regmap_bus, priv,
+ 					&regmap_config);
+ 	if (IS_ERR(priv->regmap))
+diff --git a/drivers/net/dsa/mt7530.c b/drivers/net/dsa/mt7530.c
+index c5212d5..fc95f4e 100644
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -218,29 +218,13 @@ mt7530_mii_read(struct mt7530_priv *priv, u32 reg)
+ 
+ int mt7530_write(struct mt7530_priv *priv, u32 reg, u32 val)
+ {
+-	int ret;
+-
+-	mt7530_mutex_lock(priv);
+-
+-	ret = mt7530_mii_write(priv, reg, val);
+-
+-	mt7530_mutex_unlock(priv);
+-
+-	return ret;
++	return mt7530_mii_write(priv, reg, val);
+ }
+ 
+ static u32
+ _mt7530_read(struct mt7530_dummy_poll *p)
+ {
+-	u32 val;
+-
+-	mt7530_mutex_lock(p->priv);
+-
+-	val = mt7530_mii_read(p->priv, p->reg);
+-
+-	mt7530_mutex_unlock(p->priv);
+-
+-	return val;
++	return mt7530_mii_read(p->priv, p->reg);
+ }
+ 
+ u32 mt7530_read(struct mt7530_priv *priv, u32 reg)
+@@ -255,11 +239,7 @@ static void
+ mt7530_rmw(struct mt7530_priv *priv, u32 reg,
+ 	   u32 mask, u32 set)
+ {
+-	mt7530_mutex_lock(priv);
+-
+ 	regmap_update_bits(priv->regmap, reg, mask, set);
+-
+-	mt7530_mutex_unlock(priv);
+ }
+ 
+ static void
+@@ -286,15 +266,11 @@ mt7530_fdb_cmd(struct mt7530_priv *priv, enum mt7530_fdb_cmd cmd, u32 *rsp)
+ 	if (ret)
+ 		return ret;
+ 
+-	mt7530_mutex_lock(priv);
+-
+ 	ret = regmap_read_poll_timeout(priv->regmap, MT7530_ATC, val,
+ 				       !(val & ATC_BUSY), 20, 20000);
+ 	if (!ret)
+ 		ret = regmap_read(priv->regmap, MT7530_ATC, &val);
+ 
+-	mt7530_mutex_unlock(priv);
+-
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "reset timeout\n");
+ 		return ret;
+@@ -588,7 +564,7 @@ int mt7531_ind_c45_phy_read(struct mt7530_priv *priv, int port, int devad,
+ 	u32 reg, val;
+ 	int ret;
+ 
+-	mt7530_mutex_lock(priv);
++	mutex_lock(&priv->phy_iac_mutex);
+ 
+ 	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+ 				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
+@@ -625,7 +601,7 @@ int mt7531_ind_c45_phy_read(struct mt7530_priv *priv, int port, int devad,
+ 
+ 	ret = val & MT7531_MDIO_RW_DATA_MASK;
+ out:
+-	mt7530_mutex_unlock(priv);
++	mutex_unlock(&priv->phy_iac_mutex);
+ 
+ 	return ret;
+ }
+@@ -636,7 +612,7 @@ int mt7531_ind_c45_phy_write(struct mt7530_priv *priv, int port, int devad,
+ 	u32 val, reg;
+ 	int ret;
+ 
+-	mt7530_mutex_lock(priv);
++	mutex_lock(&priv->phy_iac_mutex);
+ 
+ 	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+ 				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
+@@ -672,7 +648,7 @@ int mt7531_ind_c45_phy_write(struct mt7530_priv *priv, int port, int devad,
+ 	}
+ 
+ out:
+-	mt7530_mutex_unlock(priv);
++	mutex_unlock(&priv->phy_iac_mutex);
+ 
+ 	return ret;
+ }
+@@ -682,7 +658,7 @@ int mt7531_ind_c22_phy_read(struct mt7530_priv *priv, int port, int regnum)
+ 	int ret;
+ 	u32 val;
+ 
+-	mt7530_mutex_lock(priv);
++	mutex_lock(&priv->phy_iac_mutex);
+ 
+ 	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+ 				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
+@@ -707,7 +683,7 @@ int mt7531_ind_c22_phy_read(struct mt7530_priv *priv, int port, int regnum)
+ 
+ 	ret = val & MT7531_MDIO_RW_DATA_MASK;
+ out:
+-	mt7530_mutex_unlock(priv);
++	mutex_unlock(&priv->phy_iac_mutex);
+ 
+ 	return ret;
+ }
+@@ -718,7 +694,7 @@ int mt7531_ind_c22_phy_write(struct mt7530_priv *priv, int port, int regnum,
+ 	int ret;
+ 	u32 reg;
+ 
+-	mt7530_mutex_lock(priv);
++	mutex_lock(&priv->phy_iac_mutex);
+ 
+ 	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, reg,
+ 				       !(reg & MT7531_PHY_ACS_ST), 20, 100000);
+@@ -742,7 +718,7 @@ int mt7531_ind_c22_phy_write(struct mt7530_priv *priv, int port, int regnum,
+ 	}
+ 
+ out:
+-	mt7530_mutex_unlock(priv);
++	mutex_unlock(&priv->phy_iac_mutex);
+ 
+ 	return ret;
+ }
+@@ -1361,28 +1337,23 @@ mt7530_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
+ 	if (!dsa_is_cpu_port(ds, port))
+ 		return 0;
+ 
+-	mt7530_mutex_lock(priv);
+-
+-	val = mt7530_mii_read(priv, MT7530_GMACCR);
+-	val &= ~MAX_RX_PKT_LEN_MASK;
++	u32 mask = MAX_RX_PKT_LEN_MASK;
+ 
+ 	/* RX length also includes Ethernet header, MTK tag, and FCS length */
+ 	length = new_mtu + ETH_HLEN + MTK_HDR_LEN + ETH_FCS_LEN;
+ 	if (length <= 1522) {
+-		val |= MAX_RX_PKT_LEN_1522;
++		val = MAX_RX_PKT_LEN_1522;
+ 	} else if (length <= 1536) {
+-		val |= MAX_RX_PKT_LEN_1536;
++		val = MAX_RX_PKT_LEN_1536;
+ 	} else if (length <= 1552) {
+-		val |= MAX_RX_PKT_LEN_1552;
++		val = MAX_RX_PKT_LEN_1552;
+ 	} else {
+-		val &= ~MAX_RX_JUMBO_MASK;
+-		val |= MAX_RX_JUMBO(DIV_ROUND_UP(length, 1024));
+-		val |= MAX_RX_PKT_LEN_JUMBO;
++		mask |= MAX_RX_JUMBO_MASK;
++		val = MAX_RX_JUMBO(DIV_ROUND_UP(length, 1024)) |
++		      MAX_RX_PKT_LEN_JUMBO;
+ 	}
+ 
+-	mt7530_mii_write(priv, MT7530_GMACCR, val);
+-
+-	mt7530_mutex_unlock(priv);
++	mt7530_rmw(priv, MT7530_GMACCR, mask, val);
+ 
+ 	return 0;
+ }
+@@ -1551,15 +1522,11 @@ mt7530_vlan_cmd(struct mt7530_priv *priv, enum mt7530_vlan_cmd cmd, u16 vid)
+ 	if (ret)
+ 		return ret;
+ 
+-	mt7530_mutex_lock(priv);
+-
+ 	ret = regmap_read_poll_timeout(priv->regmap, MT7530_VTCR, val,
+ 				       !(val & VTCR_BUSY), 20, 20000);
+ 	if (!ret)
+ 		ret = regmap_read(priv->regmap, MT7530_VTCR, &val);
+ 
+-	mt7530_mutex_unlock(priv);
+-
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		return ret;
+@@ -2226,21 +2193,6 @@ static const struct regmap_irq mt7530_irqs[] = {
+ 	REGMAP_IRQ_REG_LINE(31, 32), /* ACL */
+ };
+ 
+-/* Serialize regmap-irq's mask sync like every other regmap user */
+-static int mt7530_irq_mask_sync(int index, unsigned int mask_buf_def,
+-				unsigned int mask_buf, void *irq_drv_data)
+-{
+-	struct mt7530_priv *priv = irq_drv_data;
+-	int ret;
+-
+-	mt7530_mutex_lock(priv);
+-	ret = regmap_update_bits(priv->regmap, MT7530_SYS_INT_EN,
+-				 mask_buf_def, ~mask_buf);
+-	mt7530_mutex_unlock(priv);
+-
+-	return ret;
+-}
+-
+ static const struct regmap_irq_chip mt7530_regmap_irq_chip = {
+ 	.name = KBUILD_MODNAME,
+ 	.status_base = MT7530_SYS_INT_STS,
+@@ -2250,14 +2202,12 @@ static const struct regmap_irq_chip mt7530_regmap_irq_chip = {
+ 	.irqs = mt7530_irqs,
+ 	.num_irqs = ARRAY_SIZE(mt7530_irqs),
+ 	.num_regs = 1,
+-	.handle_mask_sync = mt7530_irq_mask_sync,
+ };
+ 
+ static int
+ mt7530_setup_irq(struct mt7530_priv *priv)
+ {
+ 	struct regmap_irq_chip_data *irq_data;
+-	struct regmap_irq_chip *chip;
+ 	struct device *dev = priv->dev;
+ 	struct device_node *np = dev->of_node;
+ 	int irq, ret;
+@@ -2277,17 +2227,10 @@ mt7530_setup_irq(struct mt7530_priv *priv)
+ 	if (priv->id == ID_MT7530 || priv->id == ID_MT7621)
+ 		mt7530_set(priv, MT7530_TOP_SIG_CTRL, TOP_SIG_CTRL_NORMAL);
+ 
+-	chip = devm_kmemdup(dev, &mt7530_regmap_irq_chip, sizeof(*chip),
+-			    GFP_KERNEL);
+-	if (!chip)
+-		return -ENOMEM;
+-
+-	chip->irq_drv_data = priv;
+-
+ 	ret = devm_regmap_add_irq_chip_fwnode(dev, dev_fwnode(dev),
+ 					      priv->regmap, irq,
+ 					      IRQF_ONESHOT,
+-					      0, chip,
++					      0, &mt7530_regmap_irq_chip,
+ 					      &irq_data);
+ 	if (ret)
+ 		return ret;
+@@ -3390,6 +3333,7 @@ mt7530_probe_common(struct mt7530_priv *priv)
+ 	priv->ds->ops = &mt7530_switch_ops;
+ 	priv->ds->phylink_mac_ops = &mt753x_phylink_mac_ops;
+ 	mutex_init(&priv->reg_mutex);
++	mutex_init(&priv->phy_iac_mutex);
+ 	spin_lock_init(&priv->stats_lock);
+ 	INIT_DELAYED_WORK(&priv->stats_work, mt7530_stats_poll);
+ 
+@@ -3407,6 +3351,7 @@ mt7530_remove_common(struct mt7530_priv *priv)
+ 
+ 	dsa_unregister_switch(priv->ds);
+ 
++	mutex_destroy(&priv->phy_iac_mutex);
+ 	mutex_destroy(&priv->reg_mutex);
+ }
+ EXPORT_SYMBOL_GPL(mt7530_remove_common);
+diff --git a/drivers/net/dsa/mt7530.h b/drivers/net/dsa/mt7530.h
+index 4c66148..a980c7a 100644
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -875,6 +875,8 @@ struct mt7530_priv {
+ 	struct mt753x_pcs	pcs[MT7530_NUM_PORTS];
+ 	/* protect among processes for registers access*/
+ 	struct mutex reg_mutex;
++	/* serialize indirect PHY access across MT7531_PHY_IAC */
++	struct mutex phy_iac_mutex;
+ 	struct irq_domain *irq_domain;
+ 	int (*create_sgmii)(struct mt7530_priv *priv);
+ 	u8 active_cpu_ports;

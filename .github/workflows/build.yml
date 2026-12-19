@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v3.4 Hybrid NR3053 (Aurora + Rust nr3053d)
+name: Build ImmortalWrt 25.12 v3.5 Hybrid NR3053 (Aurora + Rust nr3053d)
 
 on:
   workflow_dispatch:
@@ -8,6 +8,7 @@ on:
       - 'dts/**'
       - 'configs/**'
       - 'files/**'
+      - 'patches/**'
       - 'rust/**'
       - 'scripts/**'
       - '.github/workflows/build.yml'
@@ -203,6 +204,10 @@ jobs:
           # Copy unlocked DTS (USB 3.0/2.0 + Ramoops + &hnat single-GMAC + sdmc,nr3053)
           cp -f dts/mt7981b-viettel-nr3053.dts immortalwrt/target/linux/mediatek/dts-ext/mt7981b-viettel-nr3053.dts
 
+          # Inject custom kernel patches (MT7530/MT7531 regmap MDIO locking fix)
+          cp -f patches/*.patch immortalwrt/target/linux/mediatek/patches-6.12/
+          ls -la immortalwrt/target/linux/mediatek/patches-6.12/999-dsa-12-mt7530-move-mdio-locking-into-regmap.patch
+
           # Copy custom rootfs overlay + static Rust nr3053d + multi-call symlinks
           rm -rf immortalwrt/files
           cp -a files immortalwrt/files
@@ -283,6 +288,13 @@ jobs:
           grep -Fxq "CONFIG_ZRAM_BACKEND_ZSTD=y" "${KCFG}"
           grep -Fxq "CONFIG_ZRAM_DEF_COMP_ZSTD=y" "${KCFG}"
 
+          MT7530_DIR="$(find immortalwrt/build_dir -maxdepth 6 -path '*/linux-mediatek_filogic/linux-*/drivers/net/dsa' | head -n 1)"
+          test -n "${MT7530_DIR}"
+          grep -Fq "phy_iac_mutex" "${MT7530_DIR}/mt7530.c"
+          ! grep -Fq "mt7530_irq_mask_sync" "${MT7530_DIR}/mt7530.c"
+          ! grep -Fq "disable_locking = true" "${MT7530_DIR}/mt7530-mdio.c"
+          grep -Fq "mt7530_mdio_regmap_lock" "${MT7530_DIR}/mt7530-mdio.c"
+
           cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-sysupgrade.itb dist/
           cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-initramfs-recovery.itb dist/
           cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-bl31-uboot.fip dist/
@@ -338,8 +350,8 @@ jobs:
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v3.4-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v3.4 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v3.5-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v3.5 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*
