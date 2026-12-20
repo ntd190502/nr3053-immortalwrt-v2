@@ -325,6 +325,7 @@ struct DotPool {
 }
 
 impl DotPool {
+    #[allow(deprecated)]
     fn new() -> Self {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_cfg =
@@ -376,7 +377,7 @@ impl DotPool {
                 continue;
             }
             let resp_len = u16::from_be_bytes(len_buf) as usize;
-            if resp_len < 12 || resp_len > 4096 {
+            if !(12..=4096).contains(&resp_len) {
                 continue;
             }
             let mut resp = vec![0u8; resp_len];
@@ -1035,7 +1036,7 @@ fn serve_tcp_dns(listener: TcpListener, state: Arc<SharedState>) {
                     let mut len_buf = [0u8; 2];
                     while stream.read_exact(&mut len_buf).is_ok() {
                         let qlen = u16::from_be_bytes(len_buf) as usize;
-                        if qlen < 12 || qlen > 4096 {
+                        if !(12..=4096).contains(&qlen) {
                             break;
                         }
                         let mut qbuf = vec![0u8; qlen];
@@ -1099,7 +1100,7 @@ fn build_stats_json(state: &SharedState) -> String {
         let top = state.stats.top_blocked.lock().unwrap();
         top.iter().map(|(k, &v)| (k.clone(), v)).collect()
     };
-    top_vec.sort_by(|a, b| b.1.cmp(&a.1));
+    top_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
     top_vec.truncate(20);
     let top_json: String = top_vec
         .iter()
