@@ -1,6 +1,5 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::mem::size_of;
 use std::path::Path;
 use std::process::Command;
 use std::thread;

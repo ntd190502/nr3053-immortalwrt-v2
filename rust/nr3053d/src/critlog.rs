@@ -220,7 +220,7 @@ fn execute_watchdog_action(action: WatchdogAction) {
 pub fn read_kmsg_tail(max_lines: usize) -> String {
     let fd = unsafe {
         libc::open(
-            b"/dev/kmsg\0".as_ptr() as *const libc::c_char,
+            c"/dev/kmsg".as_ptr(),
             libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
@@ -266,7 +266,7 @@ pub fn run_critlog(shutdown: &AtomicBool) {
     while !shutdown.load(Ordering::Relaxed) {
         let fd = unsafe {
             libc::open(
-                b"/dev/kmsg\0".as_ptr() as *const libc::c_char,
+                c"/dev/kmsg".as_ptr(),
                 libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
