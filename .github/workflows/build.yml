@@ -195,14 +195,6 @@ jobs:
           # Remove default-settings-chn and urngd from DEFAULT_PACKAGES.tweak / DEFAULT_PACKAGES
           sed -i 's/default-settings-chn //g; s/default-settings-chn//g; s/urngd //g; s/urngd//g' immortalwrt/include/target.mk
 
-          # Enable hardware ARMv8 CRC32 Crypto Extensions in kernel 6.12
-          KCFG_TARGET="immortalwrt/target/linux/mediatek/filogic/config-6.12"
-          if ! grep -Fq "CONFIG_CRYPTO_CRC32_ARM64_CE=" "${KCFG_TARGET}"; then
-            echo "CONFIG_CRYPTO_CRC32_ARM64_CE=y" >> "${KCFG_TARGET}"
-          else
-            sed -i 's/^# CONFIG_CRYPTO_CRC32_ARM64_CE is not set/CONFIG_CRYPTO_CRC32_ARM64_CE=y/' "${KCFG_TARGET}"
-          fi
-
           # Update Device/viettel_nr3053 in filogic-ext.mk for sdmc,nr3053 compat and zero bloat
           python3 - <<'PY'
           from pathlib import Path
@@ -341,7 +333,12 @@ jobs:
           test -n "${KCFG}"
           grep -Fxq "CONFIG_ZRAM_BACKEND_ZSTD=y" "${KCFG}"
           grep -Fxq "CONFIG_ZRAM_DEF_COMP_ZSTD=y" "${KCFG}"
-          grep -Fxq "CONFIG_CRYPTO_CRC32_ARM64_CE=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRC32=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRYPTO_CRC32=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRYPTO_CRC32C=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRYPTO_AES_ARM64_CE=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRYPTO_GHASH_ARM64_CE=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRYPTO_SHA2_ARM64_CE=y" "${KCFG}"
 
           MT7530_DIR="$(find immortalwrt/build_dir -maxdepth 6 -path '*/linux-mediatek_filogic/linux-*/drivers/net/dsa' | head -n 1)"
           test -n "${MT7530_DIR}"

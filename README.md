@@ -6,7 +6,7 @@ Bản nâng cấp **v4.0 Silicon Max** dựa trên **ImmortalWrt 25.12 (Kernel 6
 - **Mở khóa phần cứng tối đa (Silicon Max):**
   - Nối 3 ô hiệu chuẩn laser nhà máy eFuse (`0x8c8..0x8c9`: `intr`, `rx_imp`, `tx_imp`) vào cổng **USB 3.0 SerDes PHY (`&u3port0`)**.
   - Khóa `mtketh-ppe-num = <1>` (dọn sạch bảng DMA chết `PPE1` không có đường mạch vật lý, giữ nguyên 100% `PPE0 + WED0 + WOCPU` cho Wi-Fi/LAN).
-  - Bật **ARMv8 CRC32 Hardware Crypto Extensions (`CONFIG_CRYPTO_CRC32_ARM64_CE=y`)** trong kernel 6.12.
+  - Kích hoạt **ARMv8-A Hardware CRC32/CRC32C** hợp nhất trên Kernel 6.12 (`arch/arm64/lib/crc32.S`, `CONFIG_CRC32=y`, `CONFIG_CRYPTO_CRC32=y`, `CONFIG_CRYPTO_CRC32C=y`) + **ARMv8 Crypto Extensions** (`AES-CE`, `GHASH-CE`, `SHA2-CE`) và cờ biên dịch `-mcpu=cortex-a53+crypto+crc`.
   - Bật **`ITxBfEn=1`** (Implicit Beamforming) song song với `TWTSupport=1`, `IgmpSnEnable=1`, `RRMEnable=1`, `WNMEnable=1` và `FtSupport=1` (5GHz).
 - **Rust `nr3053d v4.0.0` (Pure-Syscall 0-Fork, bỏ `pwm_auto`):**
   - Đọc trực tiếp `/dev/kmsg` (khai tử tiến trình con `logread -f`), ghi syslog thẳng vào `/dev/log`, đọc UCI trực tiếp từ `/etc/config/*`, tắt EEE & Switch Pause qua `ioctl(SIOCETHTOOL)`.
