@@ -65,7 +65,8 @@ fn active_dns_service_script() -> Option<&'static str> {
         }
         return Some(DNSD_INIT);
     }
-    if Path::new(ADGH_INIT).exists() && uci::get("adguardhome.config.enabled").as_deref() == Some("1")
+    if Path::new(ADGH_INIT).exists()
+        && uci::get("adguardhome.config.enabled").as_deref() == Some("1")
     {
         return Some(ADGH_INIT);
     }
@@ -142,7 +143,9 @@ fn restore_normal_dns() {
         syslog::LOG_NOTICE,
         "DNS FAILSAFE RECOVERED: :53 healthy, restored normal dns_hijack",
     );
-    monitor::send_emergency_alert("DNS FAILSAFE RECOVERED: :53 is back online, normal DNS restored");
+    monitor::send_emergency_alert(
+        "DNS FAILSAFE RECOVERED: :53 is back online, normal DNS restored",
+    );
 }
 
 fn sleep_interruptible(secs: u32, shutdown: &AtomicBool) -> bool {

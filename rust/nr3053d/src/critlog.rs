@@ -361,7 +361,8 @@ mod tests {
 
     #[test]
     fn kmsg_parser_extracts_priority_timestamp_and_message() {
-        let raw = "2,105,8228317291,-;mtk_soc_eth eth0: NETDEV WATCHDOG: transmit queue 3 timed out\n";
+        let raw =
+            "2,105,8228317291,-;mtk_soc_eth eth0: NETDEV WATCHDOG: transmit queue 3 timed out\n";
         let (pri, ts, msg) = parse_kmsg_record(raw).unwrap();
         assert_eq!(pri, 2);
         assert_eq!(ts, 8228317291);

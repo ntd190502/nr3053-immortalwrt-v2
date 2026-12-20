@@ -202,7 +202,12 @@ impl DnsCache {
         }
     }
 
-    fn get(&mut self, key: &(String, u16, u16), now: Instant, req_id: [u8; 2]) -> Option<(Vec<u8>, bool)> {
+    fn get(
+        &mut self,
+        key: &(String, u16, u16),
+        now: Instant,
+        req_id: [u8; 2],
+    ) -> Option<(Vec<u8>, bool)> {
         let entry = self.map.get(key)?;
         let elapsed = now.saturating_duration_since(entry.inserted_at).as_secs() as u32;
         let stale = elapsed >= entry.ttl_secs;
@@ -605,7 +610,13 @@ fn build_error_reply(req: &[u8], rcode: u8) -> Vec<u8> {
     resp
 }
 
-fn build_ip_reply(req: &[u8], q: &ParsedQuestion, ttl: u32, v4: Option<[u8; 4]>, v6: Option<[u8; 16]>) -> Vec<u8> {
+fn build_ip_reply(
+    req: &[u8],
+    q: &ParsedQuestion,
+    ttl: u32,
+    v4: Option<[u8; 4]>,
+    v6: Option<[u8; 16]>,
+) -> Vec<u8> {
     let mut resp = Vec::with_capacity(q.qend + 32);
     resp.extend_from_slice(&req[..q.qend]);
     resp[2] = 0x81; // QR=1, RD=req
@@ -769,7 +780,8 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
             if resp.len() >= 12 {
                 let rcode = resp[3] & 0x0F;
                 if rcode == 0 || rcode == 3 {
-                    let ttl = extract_min_ttl(&resp, state.cfg.cache_min_ttl, state.cfg.cache_max_ttl);
+                    let ttl =
+                        extract_min_ttl(&resp, state.cfg.cache_min_ttl, state.cfg.cache_max_ttl);
                     state.cache
                         .lock()
                         .unwrap()
@@ -1114,7 +1126,9 @@ fn is_private_client(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 v4.is_loopback() || v4.is_private()
             } else {
-                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || v6.is_unicast_link_local()
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || v6.is_unicast_link_local()
             }
         }
     }

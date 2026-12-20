@@ -295,10 +295,9 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     if s.starts_with('.') || s.ends_with('.') || s.contains("..") {
         return None;
     }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'_')
-    {
+    if !s.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'_'
+    }) {
         return None;
     }
     if s.parse::<std::net::Ipv4Addr>().is_ok() {
@@ -385,7 +384,9 @@ pub fn parse_filter_line(raw_line: &str) -> Option<(RuleKind, String)> {
     let first = cols.next()?;
     if let Some(second) = cols.next() {
         if first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1" {
-            if second == "localhost" || second == "localhost.localdomain" || second == "broadcasthost"
+            if second == "localhost"
+                || second == "localhost.localdomain"
+                || second == "broadcasthost"
             {
                 return None;
             }
