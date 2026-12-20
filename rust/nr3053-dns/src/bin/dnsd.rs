@@ -90,10 +90,7 @@ impl Default for Config {
                     sni: "dns.quad9.net".to_string(),
                 },
             ],
-            udp_fallbacks: vec![
-                "1.1.1.1:53".parse().unwrap(),
-                "8.8.8.8:53".parse().unwrap(),
-            ],
+            udp_fallbacks: vec!["1.1.1.1:53".parse().unwrap(), "8.8.8.8:53".parse().unwrap()],
             cache_capacity: 4096,
             cache_min_ttl: 60,
             cache_max_ttl: 86400,
@@ -211,7 +208,11 @@ impl DnsCache {
         let entry = self.map.get(key)?;
         let elapsed = now.saturating_duration_since(entry.inserted_at).as_secs() as u32;
         let stale = elapsed >= entry.ttl_secs;
-        let rem_ttl = if stale { 30 } else { entry.ttl_secs.saturating_sub(elapsed).max(1) };
+        let rem_ttl = if stale {
+            30
+        } else {
+            entry.ttl_secs.saturating_sub(elapsed).max(1)
+        };
 
         // Drop overly stale entries (> 24h)
         if elapsed > 86_400 {
@@ -329,13 +330,12 @@ struct DotPool {
 impl DotPool {
     fn new() -> Self {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("rustls default versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let tls_cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("rustls default versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         Self {
             tls_cfg: Arc::new(tls_cfg),
             conns: Mutex::new(HashMap::new()),
@@ -705,12 +705,16 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
         || q.qname_lower == "hostname.bind"
         || (state.cfg.refuse_any && q.qtype == 255)
     {
-        state.stats.record(client_ip, &q.qname_lower, q.qtype, "REFUSED", 0);
+        state
+            .stats
+            .record(client_ip, &q.qname_lower, q.qtype, "REFUSED", 0);
         return build_error_reply(req, 5);
     }
 
     if q.qname_lower == "localhost" || q.qname_lower == "localhost.lan" {
-        state.stats.record(client_ip, &q.qname_lower, q.qtype, "LOCAL", 0);
+        state
+            .stats
+            .record(client_ip, &q.qname_lower, q.qtype, "LOCAL", 0);
         return build_ip_reply(
             req,
             &q,
@@ -721,10 +725,12 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
     }
 
     if is_local_domain(&q.qname_lower) {
-        let resp = forward_udp(state.cfg.local_dns, req, 800)
-            .unwrap_or_else(|| build_error_reply(req, 2));
+        let resp =
+            forward_udp(state.cfg.local_dns, req, 800).unwrap_or_else(|| build_error_reply(req, 2));
         let ms = start.elapsed().as_millis() as u64;
-        state.stats.record(client_ip, &q.qname_lower, q.qtype, "LOCAL", ms);
+        state
+            .stats
+            .record(client_ip, &q.qname_lower, q.qtype, "LOCAL", ms);
         return resp;
     }
 
@@ -734,7 +740,9 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
         if let Some(db) = db_opt {
             if db.lookup(q.qname_lower.as_bytes()) == FilterDecision::Blocked {
                 state.stats.blocked_queries.fetch_add(1, Ordering::Relaxed);
-                state.stats.record(client_ip, &q.qname_lower, q.qtype, "BLOCKED", 0);
+                state
+                    .stats
+                    .record(client_ip, &q.qname_lower, q.qtype, "BLOCKED", 0);
                 return build_ip_reply(
                     req,
                     &q,
@@ -754,7 +762,9 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
     };
     if let Some((resp, is_stale)) = cached {
         state.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
-        state.stats.record(client_ip, &q.qname_lower, q.qtype, "CACHE", 0);
+        state
+            .stats
+            .record(client_ip, &q.qname_lower, q.qtype, "CACHE", 0);
         if is_stale {
             let st = Arc::clone(state);
             let req_copy = req.to_vec();
@@ -782,20 +792,26 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
                 if rcode == 0 || rcode == 3 {
                     let ttl =
                         extract_min_ttl(&resp, state.cfg.cache_min_ttl, state.cfg.cache_max_ttl);
-                    state.cache
-                        .lock()
-                        .unwrap()
-                        .insert(cache_key, resp.clone(), ttl, Instant::now());
+                    state.cache.lock().unwrap().insert(
+                        cache_key,
+                        resp.clone(),
+                        ttl,
+                        Instant::now(),
+                    );
                 }
                 resp[0] = req_id[0];
                 resp[1] = req_id[1];
             }
-            state.stats.record(client_ip, &q.qname_lower, q.qtype, via, ms);
+            state
+                .stats
+                .record(client_ip, &q.qname_lower, q.qtype, via, ms);
             resp
         }
         None => {
             let ms = start.elapsed().as_millis() as u64;
-            state.stats.record(client_ip, &q.qname_lower, q.qtype, "SERVFAIL", ms);
+            state
+                .stats
+                .record(client_ip, &q.qname_lower, q.qtype, "SERVFAIL", ms);
             build_error_reply(req, 2)
         }
     }
@@ -1155,30 +1171,35 @@ fn serve_http(listener: TcpListener, state: Arc<SharedState>) {
                 let path = parts.next().unwrap_or("/");
 
                 let (status, ctype, body): (&str, &str, Vec<u8>) = match (method, path) {
-                    ("GET", "/") | ("GET", "/index.html") => {
-                        ("200 OK", "text/html; charset=utf-8", UI_HTML.as_bytes().to_vec())
-                    }
+                    ("GET", "/") | ("GET", "/index.html") => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        UI_HTML.as_bytes().to_vec(),
+                    ),
                     ("GET", "/api/stats") => (
                         "200 OK",
                         "application/json",
                         build_stats_json(&state).into_bytes(),
                     ),
                     ("POST", "/api/pause") => {
-                        if req.lines().any(|l| l.eq_ignore_ascii_case("x-nr3053-ui: 1")) {
+                        if req
+                            .lines()
+                            .any(|l| l.eq_ignore_ascii_case("x-nr3053-ui: 1"))
+                        {
                             let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
                             let secs: u64 = if body_part.contains(":0") { 0 } else { 300 };
-                            let until = if secs == 0 {
-                                0
-                            } else {
-                                unix_now_secs() + secs
-                            };
+                            let until = if secs == 0 { 0 } else { unix_now_secs() + secs };
                             state
                                 .stats
                                 .paused_until_unix
                                 .store(until, Ordering::Relaxed);
                             ("200 OK", "application/json", b"{\"ok\":true}".to_vec())
                         } else {
-                            ("403 Forbidden", "application/json", b"{\"ok\":false}".to_vec())
+                            (
+                                "403 Forbidden",
+                                "application/json",
+                                b"{\"ok\":false}".to_vec(),
+                            )
                         }
                     }
                     _ => ("404 Not Found", "text/plain", b"Not Found".to_vec()),
@@ -1371,7 +1392,9 @@ mod tests {
         assert!(is_local_domain("nr3053"));
         assert!(is_local_domain("nr3053.lan"));
         assert!(is_local_domain("1.88.168.192.in-addr.arpa"));
-        assert!(is_local_domain("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.a.c.a.0.2.6.d.c.c.d.d.f.ip6.arpa"));
+        assert!(is_local_domain(
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.a.c.a.0.2.6.d.c.c.d.d.f.ip6.arpa"
+        ));
         assert!(!is_local_domain("google.com"));
     }
 }

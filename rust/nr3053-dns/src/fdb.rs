@@ -202,9 +202,9 @@ impl MmapFilterDb {
         let mut prev: Option<&[u8]> = None;
         for i in 0..count {
             let (off, slen) = read_entry(buf, table_off, i);
-            let end = off
-                .checked_add(slen)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "blob offset overflow"))?;
+            let end = off.checked_add(slen).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "blob offset overflow")
+            })?;
             if end > blob_len || slen == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

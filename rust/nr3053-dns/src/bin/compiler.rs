@@ -137,7 +137,10 @@ fn download_or_cached(url: &str, cache_dir: &Path) -> Result<PathBuf, String> {
     let _ = fs::remove_file(&tmp);
 
     if fs::metadata(&cached).map(|m| m.len() > 64).unwrap_or(false) {
-        eprintln!("warn: fetch failed for {url}, using cached {}", cached.display());
+        eprintln!(
+            "warn: fetch failed for {url}, using cached {}",
+            cached.display()
+        );
         return Ok(cached);
     }
     Err(format!("failed to fetch {url} and no cache available"))
