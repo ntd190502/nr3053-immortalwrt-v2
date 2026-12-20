@@ -100,6 +100,7 @@
 	mtketh-wan = "wan";
 	mtketh-lan = "lan";
 	mtketh-max-gmac = <1>;
+	mtketh-ppe-num = <1>;
 	status = "okay";
 };
 
@@ -292,6 +293,11 @@
 
 &usb_phy {
 	status = "okay";
+};
+
+&u3port0 {
+	nvmem-cells = <&comb_intr_p0>, <&comb_rx_imp_p0>, <&comb_tx_imp_p0>;
+	nvmem-cell-names = "intr", "rx_imp", "tx_imp";
 };
 
 &xhci {

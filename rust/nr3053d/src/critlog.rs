@@ -1,10 +1,12 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::syslog;
 
 const CRIT_DIR: &str = "/etc/critical_logs";
 const CRIT_FILE: &str = "/etc/critical_logs/critical.log";
@@ -54,23 +56,28 @@ impl RateLimiter {
     }
 }
 
-/// Strip leading OpenWrt logread timestamp (e.g. "Wed Dec 16 00:10:01 2026 ")
-/// so repeated errors occurring on different seconds deduplicate cleanly.
-pub fn strip_syslog_timestamp(line: &str) -> &str {
-    let mut rest = line;
-    // Standard logread format: 5 whitespace-separated fields: Www Mmm DD HH:MM:SS YYYY
-    let bytes = line.as_bytes();
-    if bytes.len() > 25
-        && bytes[3] == b' '
-        && bytes[7] == b' '
-        && bytes[10] == b' '
-        && bytes[19] == b' '
-    {
-        if let Some(after) = line.get(25..) {
-            rest = after.trim_start();
-        }
+/// Parse `/dev/kmsg` record `<pri>,<seq>,<ts_usec>,<flags>;<msg>` -> `(pri, ts_usec, msg)`.
+pub fn parse_kmsg_record(raw: &str) -> Option<(u8, u64, &str)> {
+    if raw.starts_with(' ') {
+        return None;
     }
-    rest
+    let (hdr, msg_part) = raw.split_once(';')?;
+    let mut fields = hdr.split(',');
+    let pri: u8 = fields.next()?.trim().parse().ok()?;
+    let _seq: u64 = fields.next()?.trim().parse().ok()?;
+    let ts_usec: u64 = fields.next()?.trim().parse().ok()?;
+    let msg = msg_part.trim_end_matches(['\r', '\n']);
+    Some((pri, ts_usec, msg))
+}
+
+pub fn is_critical_message(pri: u8, msg: &str) -> bool {
+    if msg.contains("critlogd:") || msg.contains("nr3053d:") || msg.contains("manual-snapshot") {
+        return false;
+    }
+    if (pri & 7) <= 2 {
+        return true;
+    }
+    is_critical_line(msg)
 }
 
 pub fn is_critical_line(line: &str) -> bool {
@@ -171,9 +178,7 @@ fn append_crit_note(msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(CRIT_FILE) {
         let _ = writeln!(f, "nr3053d: {msg}");
     }
-    let _ = Command::new("logger")
-        .args(["-p", "kern.crit", "-t", "nr3053d", msg])
-        .status();
+    syslog::log(syslog::LOG_KERN, syslog::LOG_CRIT, msg);
 }
 
 fn execute_watchdog_action(action: WatchdogAction) {
@@ -203,10 +208,53 @@ fn execute_watchdog_action(action: WatchdogAction) {
             let _ = fs::create_dir_all(CRIT_DIR);
             let _ = fs::write(WATCHDOG_GUARD_FILE, "1\n");
             append_crit_note("ETH0 WATCHDOG (stage 2): link reset failed -> rebooting");
-            let _ = Command::new("sync").status();
+            unsafe {
+                libc::sync();
+            }
             let _ = Command::new("reboot").status();
         }
     }
+}
+
+/// Read last `max_lines` kernel messages directly from `/dev/kmsg` without spawning `dmesg`.
+pub fn read_kmsg_tail(max_lines: usize) -> String {
+    let fd = unsafe {
+        libc::open(
+            b"/dev/kmsg\0".as_ptr() as *const libc::c_char,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return String::new();
+    }
+
+    let mut lines = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EPIPE {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let s = String::from_utf8_lossy(&buf[..n as usize]);
+        if let Some((_, ts_usec, msg)) = parse_kmsg_record(&s) {
+            let secs = ts_usec / 1_000_000;
+            let rem = ts_usec % 1_000_000;
+            lines.push(format!("[{secs}.{rem:06}] {msg}"));
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
 }
 
 pub fn run_critlog(shutdown: &AtomicBool) {
@@ -216,43 +264,70 @@ pub fn run_critlog(shutdown: &AtomicBool) {
     let mut wd = WatchdogTracker::new();
 
     while !shutdown.load(Ordering::Relaxed) {
-        let mut child = match Command::new("logread")
-            .arg("-f")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(2));
-                continue;
-            }
+        let fd = unsafe {
+            libc::open(
+                b"/dev/kmsg\0".as_ptr() as *const libc::c_char,
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+
+        unsafe {
+            libc::lseek(fd, 0, libc::SEEK_END);
+        }
+
+        let mut buf = [0u8; 4096];
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
 
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line_res in reader.lines() {
+        while !shutdown.load(Ordering::Relaxed) {
+            let prc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 1000) };
+            if prc <= 0 {
+                continue;
+            }
+
+            loop {
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok(line) = line_res else {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EPIPE {
+                        continue;
+                    }
                     break;
+                }
+                if n == 0 {
+                    break;
+                }
+
+                let raw = String::from_utf8_lossy(&buf[..n as usize]);
+                let Some((pri, ts_usec, msg)) = parse_kmsg_record(&raw) else {
+                    continue;
                 };
-                if !is_critical_line(&line) {
+                if !is_critical_message(pri, msg) {
                     continue;
                 }
+
                 let now = Instant::now();
-                let wd_action = if is_eth_watchdog_line(&line) {
+                let wd_action = if is_eth_watchdog_line(msg) {
                     wd.record(now)
                 } else {
                     WatchdogAction::None
                 };
-                let body = strip_syslog_timestamp(&line);
-                if body != last_body {
+
+                if msg != last_body {
                     let (allowed, suppressed) = limiter.allow(now);
                     if allowed {
                         last_body.clear();
-                        last_body.push_str(body);
+                        last_body.push_str(msg);
 
                         rotate_if_needed();
                         if let Ok(mut f) =
@@ -264,7 +339,9 @@ pub fn run_critlog(shutdown: &AtomicBool) {
                                     "nr3053d: suppressed {suppressed} critical log lines (rate-limit)"
                                 );
                             }
-                            let _ = writeln!(f, "{line}");
+                            let secs = ts_usec / 1_000_000;
+                            let rem = ts_usec % 1_000_000;
+                            let _ = writeln!(f, "[{secs}.{rem:06}] <{pri}> {msg}");
                         }
                     }
                 }
@@ -272,11 +349,8 @@ pub fn run_critlog(shutdown: &AtomicBool) {
             }
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
-
-        if !shutdown.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(2));
+        unsafe {
+            libc::close(fd);
         }
     }
 }
@@ -286,30 +360,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_timestamp_deduplicates_across_seconds() {
-        let a = "Wed Dec 16 00:10:01 2026 kern.crit kernel: UBI error: read failed";
-        let b = "Wed Dec 16 00:10:02 2026 kern.crit kernel: UBI error: read failed";
-        assert_eq!(strip_syslog_timestamp(a), strip_syslog_timestamp(b));
-        assert_eq!(
-            strip_syslog_timestamp(a),
-            "kern.crit kernel: UBI error: read failed"
-        );
+    fn kmsg_parser_extracts_priority_timestamp_and_message() {
+        let raw = "2,105,8228317291,-;mtk_soc_eth eth0: NETDEV WATCHDOG: transmit queue 3 timed out\n";
+        let (pri, ts, msg) = parse_kmsg_record(raw).unwrap();
+        assert_eq!(pri, 2);
+        assert_eq!(ts, 8228317291);
+        assert!(is_critical_message(pri, msg));
+        assert!(is_eth_watchdog_line(msg));
+        assert_eq!(parse_kmsg_record(" SUBSYSTEM=net\n"), None);
     }
 
     #[test]
     fn critical_matcher_filters_expected_events() {
-        assert!(is_critical_line(
-            "Wed Dec 16 00:10:01 2026 kern.crit kernel: OOM"
-        ));
-        assert!(is_critical_line(
-            "Wed Dec 16 00:10:01 2026 kern.err kernel: UBI error: bad PEB"
-        ));
-        assert!(!is_critical_line(
-            "Wed Dec 16 00:10:01 2026 daemon.info hostapd: STA connected"
-        ));
-        assert!(!is_critical_line(
-            "Wed Dec 16 00:10:01 2026 user.info nr3053d: UBI error test"
-        ));
+        assert!(is_critical_message(2, "any crit message"));
+        assert!(is_critical_message(3, "UBI error: bad PEB"));
+        assert!(!is_critical_message(6, "hostapd: STA connected"));
+        assert!(!is_critical_message(2, "nr3053d: UBI error test"));
     }
 
     #[test]
@@ -323,16 +389,6 @@ mod tests {
         assert_eq!(lim.allow(start), (false, 0));
         let later = start + REFILL_INTERVAL;
         assert_eq!(lim.allow(later), (true, 2));
-    }
-
-    #[test]
-    fn eth_watchdog_matcher_identifies_mtk_eth0() {
-        assert!(is_eth_watchdog_line(
-            "Fri Dec 18 14:32:55 2026 kern.crit kernel: mtk_soc_eth eth0: NETDEV WATCHDOG: transmit queue 3 timed out"
-        ));
-        assert!(!is_eth_watchdog_line(
-            "Fri Dec 18 14:32:55 2026 kern.crit kernel: ra0: NETDEV WATCHDOG: timed out"
-        ));
     }
 
     #[test]

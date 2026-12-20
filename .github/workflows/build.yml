@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v3.5 Hybrid NR3053 (Aurora + Rust nr3053d)
+name: Build ImmortalWrt 25.12 v4.0 Silicon Max NR3053 (Aurora + Rust nr3053d & nr3053-dns)
 
 on:
   workflow_dispatch:
@@ -28,10 +28,10 @@ env:
   UBOOT_DHCPD_REPO: https://github.com/quytttb/bl-mt798x-dhcpd.git
 
 jobs:
-  build-nr3053d:
-    name: Build & Verify Rust nr3053d (aarch64-musl)
+  build-rust:
+    name: Build & Verify Rust Daemons (nr3053d + nr3053-dns)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: 1. Checkout repo
@@ -39,73 +39,112 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 2. Install Rust stable toolchain with aarch64-musl target
+      - name: 2. Install cross-C toolchain for ring (aarch64-linux-gnu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file
+
+      - name: 3. Install Rust stable toolchain with aarch64-musl & armv7-musleabihf targets
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf
 
-      - name: 3. Cache Cargo registry
+      - name: 4. Cache Cargo registry & build targets
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             rust/nr3053d/target
-          key: cargo-nr3053d-${{ hashFiles('rust/nr3053d/Cargo.toml', 'rust/nr3053d/.cargo/config.toml') }}
+            rust/nr3053-dns/target
+          key: cargo-nr3053-v4-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/.cargo/config.toml') }}
           restore-keys: |
-            cargo-nr3053d-
+            cargo-nr3053-v4-
 
-      - name: 4. Format, Clippy, Unit Tests
-        working-directory: rust/nr3053d
+      - name: 5. Format, Clippy, Unit Tests (nr3053d + nr3053-dns)
         run: |
           set -euo pipefail
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          (
+            cd rust/nr3053d
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+          )
+          (
+            cd rust/nr3053-dns
+            cargo fmt --check
+            cargo clippy --all-targets --features daemon -- -D warnings
+            cargo test --features daemon
+          )
 
-      - name: 5. Cross-compile static aarch64-unknown-linux-musl binary
-        working-directory: rust/nr3053d
+      - name: 6. Cross-compile & verify static musl binaries
         run: |
           set -euo pipefail
-          cargo build --release --target aarch64-unknown-linux-musl
-          BIN="target/aarch64-unknown-linux-musl/release/nr3053d"
-          ls -lh "$BIN"
-          file "$BIN"
-          file "$BIN" | grep -q "ARM aarch64"
-          file "$BIN" | grep -q "statically linked"
-          if readelf -d "$BIN" 2>/dev/null | grep -q "(NEEDED)"; then
-            echo "ERROR: nr3053d has dynamic DT_NEEDED entries!" >&2
-            readelf -d "$BIN" >&2
-            exit 1
-          fi
-          SIZE="$(stat -c %s "$BIN")"
-          test "$SIZE" -lt 1048576
-          echo "Verified static nr3053d size: ${SIZE} bytes (< 1 MiB)"
+          mkdir -p dist-rust
 
-      - name: 6. Upload nr3053d artifact
+          verify_static() {
+            local bin="$1"
+            local arch_pat="$2"
+            local max_bytes="$3"
+            ls -lh "$bin"
+            file "$bin"
+            file "$bin" | grep -q "$arch_pat"
+            file "$bin" | grep -q "statically linked"
+            if readelf -d "$bin" 2>/dev/null | grep -q "(NEEDED)"; then
+              echo "ERROR: $bin has dynamic DT_NEEDED entries!" >&2
+              readelf -d "$bin" >&2
+              exit 1
+            fi
+            local sz
+            sz="$(stat -c %s "$bin")"
+            test "$sz" -lt "$max_bytes"
+            echo "Verified static $bin size: ${sz} bytes (< ${max_bytes})"
+          }
+
+          (
+            cd rust/nr3053d
+            cargo build --release --target aarch64-unknown-linux-musl
+            verify_static "target/aarch64-unknown-linux-musl/release/nr3053d" "ARM aarch64" 1048576
+            cp -f "target/aarch64-unknown-linux-musl/release/nr3053d" "../../dist-rust/nr3053d"
+          )
+
+          (
+            cd rust/nr3053-dns
+            CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc \
+            AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \
+              cargo build --release --features daemon --bin nr3053-dnsd --target aarch64-unknown-linux-musl
+            verify_static "target/aarch64-unknown-linux-musl/release/nr3053-dnsd" "ARM aarch64" 3145728
+            cp -f "target/aarch64-unknown-linux-musl/release/nr3053-dnsd" "../../dist-rust/nr3053-dnsd"
+
+            cargo build --release --no-default-features --bin nr3053-dns-compiler --target armv7-unknown-linux-musleabihf
+            verify_static "target/armv7-unknown-linux-musleabihf/release/nr3053-dns-compiler" "ARM," 1048576
+            cp -f "target/armv7-unknown-linux-musleabihf/release/nr3053-dns-compiler" "../../dist-rust/nr3053-dns-compiler"
+          )
+
+      - name: 7. Upload Rust static binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nr3053d-aarch64-musl
-          path: rust/nr3053d/target/aarch64-unknown-linux-musl/release/nr3053d
-          retention-days: 7
+          name: nr3053-v4-rust-binaries
+          path: dist-rust/*
+          retention-days: 14
 
   build-firmware:
-    name: Build NR3053 v2 Firmware + U-Boot + APK Feed
-    needs: build-nr3053d
+    name: Build NR3053 v4 Firmware + U-Boot + APK Feed
+    needs: build-rust
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
     steps:
-      - name: 1. Checkout NR3053 v2 overlay repo
+      - name: 1. Checkout NR3053 v4 overlay repo
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: 2. Download verified Rust nr3053d binary
+      - name: 2. Download verified Rust binaries
         uses: actions/download-artifact@v4
         with:
-          name: nr3053d-aarch64-musl
+          name: nr3053-v4-rust-binaries
           path: bin-overlay/
 
       - name: 3. Free runner disk space
@@ -150,11 +189,19 @@ jobs:
           git clone --depth 1 "${AURORA_CONFIG_REPO}" package/aurora/luci-app-aurora-config
           ./scripts/feeds install -a
 
-      - name: 8. Inject NR3053 v2 DTS, clean profile, files, nr3053d & config
+      - name: 8. Inject NR3053 v4 DTS, kernel CRC32 CE, clean profile, files & Rust binaries
         run: |
           set -euo pipefail
           # Remove default-settings-chn and urngd from DEFAULT_PACKAGES.tweak / DEFAULT_PACKAGES
           sed -i 's/default-settings-chn //g; s/default-settings-chn//g; s/urngd //g; s/urngd//g' immortalwrt/include/target.mk
+
+          # Enable hardware ARMv8 CRC32 Crypto Extensions in kernel 6.12
+          KCFG_TARGET="immortalwrt/target/linux/mediatek/filogic/config-6.12"
+          if ! grep -Fq "CONFIG_CRYPTO_CRC32_ARM64_CE=" "${KCFG_TARGET}"; then
+            echo "CONFIG_CRYPTO_CRC32_ARM64_CE=y" >> "${KCFG_TARGET}"
+          else
+            sed -i 's/^# CONFIG_CRYPTO_CRC32_ARM64_CE is not set/CONFIG_CRYPTO_CRC32_ARM64_CE=y/' "${KCFG_TARGET}"
+          fi
 
           # Update Device/viettel_nr3053 in filogic-ext.mk for sdmc,nr3053 compat and zero bloat
           python3 - <<'PY'
@@ -172,7 +219,7 @@ jobs:
           mk.write_text(txt, encoding="utf-8")
           PY
 
-          # Fix upstream mtkhqos anonymous section + mtwifi-cfg TWT/IGMP Snooping defaults
+          # Fix upstream mtkhqos anonymous section + mtwifi-cfg TWT/IGMP Snooping/ITxBfEn defaults
           python3 - <<'PY'
           from pathlib import Path
 
@@ -199,22 +246,29 @@ jobs:
                   raise SystemExit(f"Expected 1 occurrence of {old!r} in {path}, found {txt.count(old)}")
               path.write_text(txt.replace(old, new, 1), encoding="utf-8")
               print(f"Patched {path}")
+
+          dat_defs = Path("immortalwrt/package/mtk/applications/mtwifi-cfg-ucode/files/usr/share/schema/mtwifi/dat-defs.json")
+          dtxt = dat_defs.read_text(encoding="utf-8")
+          if '"ITxBfEn": "0",' in dtxt:
+              dat_defs.write_text(dtxt.replace('"ITxBfEn": "0",', '"ITxBfEn": "1",', 1), encoding="utf-8")
+              print("Patched ITxBfEn=1 in dat-defs.json")
           PY
 
-          # Copy unlocked DTS (USB 3.0/2.0 + Ramoops + &hnat single-GMAC + sdmc,nr3053)
+          # Copy unlocked DTS (USB3 eFuse + PPE0-only + Ramoops + sdmc,nr3053)
           cp -f dts/mt7981b-viettel-nr3053.dts immortalwrt/target/linux/mediatek/dts-ext/mt7981b-viettel-nr3053.dts
 
           # Inject custom kernel patches (MT7530/MT7531 regmap MDIO locking fix)
           cp -f patches/*.patch immortalwrt/target/linux/mediatek/patches-6.12/
           ls -la immortalwrt/target/linux/mediatek/patches-6.12/999-dsa-12-mt7530-move-mdio-locking-into-regmap.patch
 
-          # Copy custom rootfs overlay + static Rust nr3053d + multi-call symlinks
+          # Copy custom rootfs overlay + static Rust binaries + multi-call symlinks
           rm -rf immortalwrt/files
           cp -a files immortalwrt/files
           find immortalwrt/files -type f -exec sed -i 's/\r$//' {} +
           mkdir -p immortalwrt/files/usr/sbin
           cp -f bin-overlay/nr3053d immortalwrt/files/usr/sbin/nr3053d
-          chmod 0755 immortalwrt/files/usr/sbin/nr3053d
+          cp -f bin-overlay/nr3053-dnsd immortalwrt/files/usr/sbin/nr3053-dnsd
+          chmod 0755 immortalwrt/files/usr/sbin/nr3053d immortalwrt/files/usr/sbin/nr3053-dnsd
           ln -sf nr3053d immortalwrt/files/usr/sbin/nr3053-role
           ln -sf nr3053d immortalwrt/files/usr/sbin/nr3053-tune
           ln -sf nr3053d immortalwrt/files/usr/sbin/gpio14-ctl
@@ -287,6 +341,7 @@ jobs:
           test -n "${KCFG}"
           grep -Fxq "CONFIG_ZRAM_BACKEND_ZSTD=y" "${KCFG}"
           grep -Fxq "CONFIG_ZRAM_DEF_COMP_ZSTD=y" "${KCFG}"
+          grep -Fxq "CONFIG_CRYPTO_CRC32_ARM64_CE=y" "${KCFG}"
 
           MT7530_DIR="$(find immortalwrt/build_dir -maxdepth 6 -path '*/linux-mediatek_filogic/linux-*/drivers/net/dsa' | head -n 1)"
           test -n "${MT7530_DIR}"
@@ -301,6 +356,8 @@ jobs:
           cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-preloader.bin dist/
           cp immortalwrt/bin/targets/mediatek/filogic/*.manifest dist/
           cp bin-overlay/nr3053d dist/nr3053d
+          cp bin-overlay/nr3053-dnsd dist/nr3053-dnsd
+          cp bin-overlay/nr3053-dns-compiler dist/nr3053-dns-compiler
 
           FIP_DHCPD="$(find uboot-dhcpd/output -maxdepth 2 -type f -name 'fip-*viettel*nr3053*.bin' | head -n 1)"
           BL2_DHCPD="$(find uboot-dhcpd/output -maxdepth 2 -type f -name 'bl2-*viettel*nr3053*.img' | head -n 1)"
@@ -337,21 +394,21 @@ jobs:
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git checkout -b gh-pages
           git add -A
-          git commit -m "Publish NR3053 v2 25.12 APK kmods (${{ github.run_number }})"
+          git commit -m "Publish NR3053 v4 25.12 APK kmods (${{ github.run_number }})"
           git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
 
       - name: 14. Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nr3053-v2-aurora-release
+          name: nr3053-v4-aurora-release
           path: dist/
           retention-days: 14
 
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v3.5-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v3.5 Hybrid + Aurora + nr3053d (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v4.0-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v4.0 Silicon Max + Aurora + Rust (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

@@ -4,6 +4,7 @@ mod gpio;
 mod logguard;
 mod monitor;
 mod netlink;
+mod syslog;
 mod tune;
 mod uci;
 
@@ -126,7 +127,7 @@ fn main() {
         "snapshot" => tune::write_manual_snapshot(),
         _ => {
             eprintln!(
-                "Usage: nr3053d [daemon|tune|role <router|ap|status>|status|health|alert-test|gpio <off|usb_5v|fan_auto|pwm_auto>|stealth-toggle|snapshot]"
+                "Usage: nr3053d [daemon|tune|role <router|ap|status>|status|health|alert-test|gpio <off|usb_5v|fan_auto>|stealth-toggle|snapshot]"
             );
             std::process::exit(1);
         }

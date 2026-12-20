@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{critlog, gpio, tune};
+use crate::{critlog, gpio, syslog, tune};
 
 const ENV_PATH: &str = "/etc/temp_alert.env";
 const HEALTH_JSON_PATH: &str = "/tmp/nr3053_health.json";
@@ -223,15 +223,11 @@ fn send_metric_alert(cfg: &AlertConfig, temp_c: f64, cpu_pct: f64, status: &str)
         "━━━━━━━━━━━━━━━━━━━━\n• Host: {host}\n• CPU Temp: {temp_c:.1}°C (Threshold: {}.0°C)\n• CPU Usage: {cpu_pct:.1}% (Threshold: {:.0}%)\n• Status: {status}\n• Memory Free: {mem_free} MB / {mem_total} MB\n• System Load: {load}\n━━━━━━━━━━━━━━━━━━━━",
         cfg.temp_limit, cfg.cpu_limit
     );
-    let _ = Command::new("logger")
-        .args([
-            "-t",
-            "nr3053d",
-            "-p",
-            "user.warn",
-            &format!("{host}: {status} temp={temp_c:.1}C cpu={cpu_pct:.1}% mem_free={mem_free}MB"),
-        ])
-        .status();
+    syslog::log(
+        syslog::LOG_USER,
+        syslog::LOG_WARNING,
+        &format!("{host}: {status} temp={temp_c:.1}C cpu={cpu_pct:.1}% mem_free={mem_free}MB"),
+    );
     send_telegram_text(cfg, &text)
 }
 
@@ -260,7 +256,7 @@ pub fn alert_test() {
     }
     let temp_c = gpio::read_temp_mc() as f64 / 1000.0;
     let cpu_pct = read_cpu_pct();
-    if !send_metric_alert(&cfg, temp_c, cpu_pct, "Test OK (nr3053d v3)") {
+    if !send_metric_alert(&cfg, temp_c, cpu_pct, "Test OK (nr3053d v4)") {
         std::process::exit(1);
     }
     println!("Telegram test alert sent.");

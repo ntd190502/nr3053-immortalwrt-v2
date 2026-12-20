@@ -1,0 +1,30 @@
+[package]
+name = "nr3053-dns"
+version = "4.0.0"
+edition = "2021"
+description = "Split-engine static Rust DNS filter compiler (88.3) & mmap DoT resolver (88.1)"
+
+[features]
+default = []
+daemon = ["dep:rustls", "dep:webpki-roots"]
+
+[dependencies]
+libc = "0.2"
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "0.26", optional = true }
+
+[[bin]]
+name = "nr3053-dns-compiler"
+path = "src/bin/compiler.rs"
+
+[[bin]]
+name = "nr3053-dnsd"
+path = "src/bin/dnsd.rs"
+required-features = ["daemon"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

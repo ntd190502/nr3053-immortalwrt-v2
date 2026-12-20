@@ -1,13 +1,16 @@
 use std::net::UdpSocket;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::{monitor, uci};
+use crate::{monitor, syslog, uci};
 
 const PROBE_INTERVAL_SECS: u32 = 15;
 const FAILSAFE_REPROBE_SECS: u32 = 60;
+const DNSD_INIT: &str = "/etc/init.d/nr3053-dnsd";
+const ADGH_INIT: &str = "/etc/init.d/adguardhome";
 
 /// Minimal RFC 1035 DNS A query for `localhost.` (27 bytes).
 pub fn build_dns_query(tx_id: u16) -> [u8; 27] {
@@ -34,7 +37,7 @@ pub fn is_valid_dns_reply(buf: &[u8], expected_tx: u16) -> bool {
     rx_tx == expected_tx && qr_bit
 }
 
-fn probe_adguard(tx_id: u16) -> bool {
+fn probe_dns_local(tx_id: u16) -> bool {
     let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else {
         return false;
     };
@@ -51,9 +54,42 @@ fn probe_adguard(tx_id: u16) -> bool {
     }
 }
 
+fn active_dns_service_script() -> Option<&'static str> {
+    if Path::new(DNSD_INIT).exists() {
+        if uci::get("nr3053_dns.config.enabled").as_deref() == Some("0") {
+            return None;
+        }
+        let dnsmasq_port = uci::get("dhcp.@dnsmasq[0].port");
+        if matches!(dnsmasq_port.as_deref(), None | Some("53")) {
+            return None;
+        }
+        return Some(DNSD_INIT);
+    }
+    if Path::new(ADGH_INIT).exists() && uci::get("adguardhome.config.enabled").as_deref() == Some("1")
+    {
+        return Some(ADGH_INIT);
+    }
+    None
+}
+
 fn activate_failsafe_dns() {
     let _ = Command::new("nft")
         .args(["flush", "chain", "inet", "fw4", "dns_hijack"])
+        .status();
+    let _ = Command::new("nft")
+        .args([
+            "add",
+            "rule",
+            "inet",
+            "fw4",
+            "dns_hijack",
+            "ip",
+            "saddr",
+            "192.168.88.3",
+            "return",
+            "comment",
+            "\"Bypass Box 88.3 DNS intercept\"",
+        ])
         .status();
     let _ = Command::new("nft")
         .args([
@@ -89,34 +125,24 @@ fn activate_failsafe_dns() {
             "\"nr3053d DNS failsafe to dnsmasq\"",
         ])
         .status();
-    let _ = Command::new("logger")
-        .args([
-            "-p",
-            "kern.crit",
-            "-t",
-            "nr3053d",
-            "DNS FAILSAFE ACTIVE: AdGuardHome :53 down, bypassed to dnsmasq :5353",
-        ])
-        .status();
+    syslog::log(
+        syslog::LOG_KERN,
+        syslog::LOG_CRIT,
+        "DNS FAILSAFE ACTIVE: :53 down, bypassed to dnsmasq :5353",
+    );
     monitor::send_emergency_alert(
-        "DNS FAILSAFE ACTIVE: AdGuardHome :53 down -> redirected LAN/Home DNS to dnsmasq :5353",
+        "DNS FAILSAFE ACTIVE: :53 down -> redirected LAN/Home DNS to dnsmasq :5353",
     );
 }
 
 fn restore_normal_dns() {
     let _ = Command::new("/etc/init.d/firewall").arg("reload").status();
-    let _ = Command::new("logger")
-        .args([
-            "-p",
-            "kern.notice",
-            "-t",
-            "nr3053d",
-            "DNS FAILSAFE RECOVERED: AdGuardHome :53 healthy, restored normal dns_hijack",
-        ])
-        .status();
-    monitor::send_emergency_alert(
-        "DNS FAILSAFE RECOVERED: AdGuardHome :53 is back online, normal DNS restored",
+    syslog::log(
+        syslog::LOG_KERN,
+        syslog::LOG_NOTICE,
+        "DNS FAILSAFE RECOVERED: :53 healthy, restored normal dns_hijack",
     );
+    monitor::send_emergency_alert("DNS FAILSAFE RECOVERED: :53 is back online, normal DNS restored");
 }
 
 fn sleep_interruptible(secs: u32, shutdown: &AtomicBool) -> bool {
@@ -130,8 +156,7 @@ fn sleep_interruptible(secs: u32, shutdown: &AtomicBool) -> bool {
 }
 
 pub fn run_watchdog(shutdown: &AtomicBool) {
-    // Allow AdGuardHome initial boot blocklist load (~25s) before probing
-    if !sleep_interruptible(25, shutdown) {
+    if !sleep_interruptible(10, shutdown) {
         return;
     }
 
@@ -141,8 +166,14 @@ pub fn run_watchdog(shutdown: &AtomicBool) {
     let mut failsafe_active = false;
 
     while !shutdown.load(Ordering::Relaxed) {
-        let enabled = uci::get("adguardhome.config.enabled").as_deref() == Some("1");
-        if !enabled {
+        let is_router = uci::get_role() == "router";
+        let svc_opt = if is_router {
+            active_dns_service_script()
+        } else {
+            None
+        };
+
+        let Some(svc_script) = svc_opt else {
             if failsafe_active {
                 restore_normal_dns();
                 failsafe_active = false;
@@ -153,10 +184,10 @@ pub fn run_watchdog(shutdown: &AtomicBool) {
                 return;
             }
             continue;
-        }
+        };
 
         tx_id = tx_id.wrapping_add(1);
-        if probe_adguard(tx_id) {
+        if probe_dns_local(tx_id) {
             miss_streak = 0;
             restart_attempts = 0;
             if failsafe_active {
@@ -169,20 +200,14 @@ pub fn run_watchdog(shutdown: &AtomicBool) {
                 if restart_attempts < 2 {
                     restart_attempts += 1;
                     miss_streak = 0;
-                    let _ = Command::new("logger")
-                        .args([
-                            "-p",
-                            "kern.warn",
-                            "-t",
-                            "nr3053d",
-                            &format!(
-                                "AdGuardHome :53 unresponsive, restarting (attempt {restart_attempts}/2)"
-                            ),
-                        ])
-                        .status();
-                    let _ = Command::new("/etc/init.d/adguardhome")
-                        .arg("restart")
-                        .status();
+                    syslog::log(
+                        syslog::LOG_KERN,
+                        syslog::LOG_WARNING,
+                        &format!(
+                            "DNS :53 unresponsive, restarting {svc_script} (attempt {restart_attempts}/2)"
+                        ),
+                    );
+                    let _ = Command::new(svc_script).arg("restart").status();
                     if !sleep_interruptible(15, shutdown) {
                         return;
                     }
@@ -214,8 +239,8 @@ mod tests {
         let q = build_dns_query(0x1234);
         assert_eq!(q.len(), 27);
         assert_eq!(&q[0..2], &[0x12, 0x34]);
-        assert_eq!(&q[4..6], &[0x00, 0x01]); // QDCOUNT=1
-        assert_eq!(q[12], 9); // "localhost" length
+        assert_eq!(&q[4..6], &[0x00, 0x01]);
+        assert_eq!(q[12], 9);
         assert_eq!(&q[13..22], b"localhost");
         assert_eq!(q[22], 0);
     }
@@ -225,10 +250,10 @@ mod tests {
         let mut resp = [0u8; 12];
         resp[0] = 0xAB;
         resp[1] = 0xCD;
-        resp[2] = 0x81; // QR=1
+        resp[2] = 0x81;
         assert!(is_valid_dns_reply(&resp, 0xABCD));
         assert!(!is_valid_dns_reply(&resp, 0x1234));
-        resp[2] = 0x01; // QR=0
+        resp[2] = 0x01;
         assert!(!is_valid_dns_reply(&resp, 0xABCD));
     }
 }

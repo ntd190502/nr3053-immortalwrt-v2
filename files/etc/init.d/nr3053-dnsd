@@ -1,0 +1,34 @@
+#!/bin/sh /etc/rc.common
+
+START=19
+STOP=89
+USE_PROCD=1
+
+start_service() {
+	local role dns_port enabled
+	role="$(uci -q get system.@system[0].nr3053_role)"
+	[ "$role" = "ap" ] && return 0
+
+	enabled="$(uci -q get nr3053_dns.config.enabled)"
+	[ "$enabled" = "0" ] && return 0
+
+	# Avoid port :53 collision on fresh factory-reset ROM where dnsmasq owns :53
+	dns_port="$(uci -q get dhcp.@dnsmasq[0].port)"
+	if [ -z "$dns_port" ] || [ "$dns_port" = "53" ]; then
+		return 0
+	fi
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/nr3053-dnsd --config /etc/nr3053-dns/config.conf
+	procd_set_param limits nofile="16384 16384"
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+}
+
+reload_service() {
+	procd_send_signal nr3053-dnsd '*' HUP
+}
+
+service_triggers() {
+	procd_add_reload_trigger "nr3053_dns" "system" "dhcp"
+}

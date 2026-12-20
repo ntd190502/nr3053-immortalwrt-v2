@@ -16,7 +16,12 @@ uci set system.@system[0].conloglevel='4'
 uci set system.@system[0].cronloglevel='9'
 uci set system.@system[0].zram_comp_algo='zstd'
 [ -n "$(uci -q get system.@system[0].nr3053_role)" ] || uci set system.@system[0].nr3053_role='router'
-[ -n "$(uci -q get system.@system[0].gpio14_mode)" ] || uci set system.@system[0].gpio14_mode='off'
+cur_gpio14="$(uci -q get system.@system[0].gpio14_mode)"
+if [ -z "$cur_gpio14" ]; then
+	uci set system.@system[0].gpio14_mode='off'
+elif [ "$cur_gpio14" = "pwm_auto" ]; then
+	uci set system.@system[0].gpio14_mode='fan_auto'
+fi
 [ -n "$(uci -q get system.@system[0].stealth_led)" ] || uci set system.@system[0].stealth_led='0'
 
 if [ -z "$(uci -q get system.ntp.server)" ]; then
@@ -79,6 +84,7 @@ for dat in /etc/wireless/mediatek/mt7981.dbdc.b0.dat /etc/wireless/mediatek/mt79
 	set_dat_kv "$dat" "IgmpSnEnable" "1"
 	set_dat_kv "$dat" "RRMEnable" "1"
 	set_dat_kv "$dat" "WNMEnable" "1"
+	set_dat_kv "$dat" "ITxBfEn" "1"
 done
 set_dat_kv /etc/wireless/mediatek/mt7981.dbdc.b1.dat "FtSupport" "1"
 if [ -f /etc/config/wireless ]; then
@@ -166,5 +172,11 @@ fi
 /etc/init.d/logram enable 2>/dev/null || true
 /etc/init.d/zram-airbag enable 2>/dev/null || true
 /etc/init.d/nr3053d enable 2>/dev/null || true
+role="$(uci -q get system.@system[0].nr3053_role)"
+if [ "$role" = "ap" ]; then
+	/etc/init.d/nr3053-dnsd disable 2>/dev/null || true
+else
+	/etc/init.d/nr3053-dnsd enable 2>/dev/null || true
+fi
 
 exit 0

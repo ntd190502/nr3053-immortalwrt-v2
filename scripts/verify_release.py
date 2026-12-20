@@ -253,11 +253,18 @@ def check_fit_and_dtb(sysupgrade_itb: Path) -> None:
     hnat_wan = hnat.get("mtketh-wan", b"").rstrip(b"\x00").decode()
     hnat_lan = hnat.get("mtketh-lan", b"").rstrip(b"\x00").decode()
     hnat_gmac = struct.unpack(">I", hnat["mtketh-max-gmac"])[0] if "mtketh-max-gmac" in hnat else -1
+    hnat_ppe = struct.unpack(">I", hnat["mtketh-ppe-num"])[0] if "mtketh-ppe-num" in hnat else -1
     assert hnat_status == "okay", f"Expected hnat status='okay', got {hnat_status!r}"
     assert hnat_wan == "wan", f"Expected hnat mtketh-wan='wan', got {hnat_wan!r}"
     assert hnat_lan == "lan", f"Expected hnat mtketh-lan='lan', got {hnat_lan!r}"
     assert hnat_gmac == 1, f"Expected hnat mtketh-max-gmac=1, got {hnat_gmac}"
-    print("  [OK] DTB /soc/hnat@15000000 (wan/lan, max-gmac=1, status=okay) verified")
+    assert hnat_ppe == 1, f"Expected hnat mtketh-ppe-num=1, got {hnat_ppe}"
+    print("  [OK] DTB /soc/hnat@15000000 (wan/lan, max-gmac=1, ppe-num=1, status=okay) verified")
+
+    u3phy = nodes.get("/soc/usb-phy@11e10000/usb-phy@700", {})
+    u3_cells = [p.decode() for p in u3phy.get("nvmem-cell-names", b"").split(b"\x00") if p]
+    assert set(["intr", "rx_imp", "tx_imp"]).issubset(set(u3_cells)), f"Missing USB3 eFuse nvmem-cell-names: {u3_cells}"
+    print(f"  [OK] DTB /soc/usb-phy@11e10000/usb-phy@700 eFuse cells={u3_cells}")
 
     ramoops = nodes.get("/reserved-memory/ramoops@42ff0000", {})
     for prop in ("record-size", "console-size", "pmsg-size"):
@@ -303,56 +310,66 @@ def check_manifest_and_feed(manifest_path: Path) -> None:
     raise AssertionError(f"APK kmods feed check failed after 6 attempts: {last_err}")
 
 
-def check_rust_binary(release_dir: Path) -> None:
-    bin_path = release_dir / "nr3053d"
-    assert bin_path.is_file(), f"Missing Rust daemon binary: {bin_path}"
+def check_static_elf(bin_path: Path, expected_class: int, expected_machine: int, max_bytes: int) -> None:
+    assert bin_path.is_file(), f"Missing Rust binary: {bin_path}"
     data = bin_path.read_bytes()
     size = len(data)
-    assert size < 1_048_576, f"nr3053d too large: {size} bytes (>= 1 MiB)"
-    assert data[:4] == b"\x7fELF", "nr3053d is not an ELF file"
-    assert data[4] == 2, "nr3053d is not ELF64"
-    assert data[5] == 1, "nr3053d is not little-endian"
+    assert size < max_bytes, f"{bin_path.name} too large: {size} bytes (>= {max_bytes})"
+    assert data[:4] == b"\x7fELF", f"{bin_path.name} is not an ELF file"
+    assert data[4] == expected_class, f"{bin_path.name} ELF class={data[4]}, expected {expected_class}"
+    assert data[5] == 1, f"{bin_path.name} is not little-endian"
     e_machine = struct.unpack_from("<H", data, 18)[0]
-    assert e_machine == 183, f"nr3053d e_machine={e_machine}, expected 183 (AArch64)"
+    assert e_machine == expected_machine, f"{bin_path.name} e_machine={e_machine}, expected {expected_machine}"
 
-    e_phoff = struct.unpack_from("<Q", data, 32)[0]
-    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    e_phoff = struct.unpack_from("<Q" if expected_class == 2 else "<I", data, 32 if expected_class == 2 else 28)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54 if expected_class == 2 else 42)
     has_dynamic = False
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
         p_type = struct.unpack_from("<I", data, off)[0]
         if p_type == 2:  # PT_DYNAMIC
             has_dynamic = True
-            p_offset, _, _, p_filesz = struct.unpack_from("<QQQQ", data, off + 8)
-            for d_off in range(p_offset, p_offset + p_filesz, 16):
-                d_tag, _ = struct.unpack_from("<qQ", data, d_off)
+            if expected_class == 2:
+                p_offset, _, _, p_filesz = struct.unpack_from("<QQQQ", data, off + 8)
+                step, fmt = 16, "<qQ"
+            else:
+                p_offset, _, _, p_filesz = struct.unpack_from("<IIII", data, off + 4)
+                step, fmt = 8, "<iI"
+            for d_off in range(p_offset, p_offset + p_filesz, step):
+                d_tag, _ = struct.unpack_from(fmt, data, d_off)
                 if d_tag == 0:
                     break
-                assert d_tag != 1, "nr3053d has DT_NEEDED dynamic dependency!"
-    print(f"  [OK] nr3053d ELF64 AArch64 static verified ({size} bytes, PT_DYNAMIC={has_dynamic}, 0 DT_NEEDED)")
+                assert d_tag != 1, f"{bin_path.name} has DT_NEEDED dynamic dependency!"
+    print(f"  [OK] {bin_path.name} static ELF verified ({size} bytes, PT_DYNAMIC={has_dynamic}, 0 DT_NEEDED)")
+
+
+def check_rust_binaries(release_dir: Path) -> None:
+    check_static_elf(release_dir / "nr3053d", 2, 183, 1_048_576)
+    check_static_elf(release_dir / "nr3053-dnsd", 2, 183, 3_145_728)
+    check_static_elf(release_dir / "nr3053-dns-compiler", 1, 40, 1_048_576)
 
 
 def main() -> int:
     release_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("release")
     print(f"Verifying release directory: {release_dir}")
 
-    print("[1/5] Checking sha256sums...")
+    print("[1/6] Checking sha256sums...")
     check_sha256sums(release_dir)
 
     sysupgrades = list(release_dir.glob("*viettel_nr3053*-sysupgrade.itb"))
     assert len(sysupgrades) == 1, f"Expected 1 sysupgrade.itb, found {sysupgrades}"
-    print("[2/5 & 3/5] Checking FIT hashes, fwtool metadata, and reverse-parsed DTB...")
+    print("[2/6 & 3/6] Checking FIT hashes, fwtool metadata, and reverse-parsed DTB...")
     check_fit_and_dtb(sysupgrades[0])
 
     manifests = list(release_dir.glob("*.manifest"))
     assert len(manifests) == 1, f"Expected 1 manifest, found {manifests}"
-    print("[4/5] Checking manifest packages and online APK kmods feed...")
+    print("[4/6] Checking manifest packages and online APK kmods feed...")
     check_manifest_and_feed(manifests[0])
 
-    print("[5/5] Checking static AArch64 Rust nr3053d binary...")
-    check_rust_binary(release_dir)
+    print("[5/6 & 6/6] Checking static Rust binaries (nr3053d, nr3053-dnsd, nr3053-dns-compiler)...")
+    check_rust_binaries(release_dir)
 
-    print("\nALL 5 VERIFICATION LAYERS PASSED 100%.")
+    print("\nALL 6 VERIFICATION LAYERS PASSED 100%.")
     return 0
 
 

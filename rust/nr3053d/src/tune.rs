@@ -1,11 +1,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::mem::size_of;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use crate::{gpio, uci};
+use crate::{critlog, gpio, uci};
 
 const HNAT_DIR: &str = "/sys/kernel/debug/hnat";
 const WARP_CONF: &str = "/proc/warp_ctrl/conf";
@@ -14,6 +15,52 @@ const SNAPSHOT_DIR: &str = "/etc/critical_logs";
 const SNAPSHOT_FILE: &str = "/etc/critical_logs/manual-snapshot.log";
 const SNAPSHOT_BAK: &str = "/etc/critical_logs/manual-snapshot.log.1";
 const SNAPSHOT_MAX_BYTES: u64 = 262_144;
+const DNSD_INIT: &str = "/etc/init.d/nr3053-dnsd";
+
+const SIOCETHTOOL: libc::c_ulong = 0x8946;
+const ETHTOOL_GPAUSEPARAM: u32 = 0x0000_0012;
+const ETHTOOL_SPAUSEPARAM: u32 = 0x0000_0013;
+const ETHTOOL_GEEE: u32 = 0x0000_0044;
+const ETHTOOL_SEEE: u32 = 0x0000_0045;
+
+#[repr(C)]
+struct EthtoolPauseparam {
+    cmd: u32,
+    autoneg: u32,
+    rx_pause: u32,
+    tx_pause: u32,
+}
+
+#[repr(C)]
+struct EthtoolEee {
+    cmd: u32,
+    supported: u32,
+    advertised: u32,
+    lp_advertised: u32,
+    eee_active: u32,
+    eee_enabled: u32,
+    tx_lpi_enabled: u32,
+    tx_lpi_timer: u32,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
+struct IfreqEthtool {
+    ifr_name: [libc::c_char; libc::IFNAMSIZ],
+    ifr_data: *mut libc::c_void,
+}
+
+fn ethtool_ioctl(sock: libc::c_int, ifname: &str, data: *mut libc::c_void) -> bool {
+    if ifname.len() >= libc::IFNAMSIZ {
+        return false;
+    }
+    let mut ifr: IfreqEthtool = unsafe { std::mem::zeroed() };
+    for (i, &b) in ifname.as_bytes().iter().enumerate() {
+        ifr.ifr_name[i] = b as libc::c_char;
+    }
+    ifr.ifr_data = data;
+    unsafe { libc::ioctl(sock, SIOCETHTOOL as _, &mut ifr as *mut IfreqEthtool) >= 0 }
+}
 
 fn write_if_exists(path: &str, value: &str) {
     if Path::new(path).exists() {
@@ -131,46 +178,73 @@ fn apply_ethtool_and_cake() {
         }
     }
 
-    for swp in ["wan", "lan1", "lan2", "lan3"] {
-        if !Path::new(&format!("/sys/class/net/{swp}")).is_dir() {
-            continue;
-        }
-        if let Ok(out) = Command::new("ethtool").args(["--show-eee", swp]).output() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if txt.contains("EEE status: enabled") {
-                let _ = Command::new("ethtool")
-                    .args(["--set-eee", swp, "eee", "off"])
-                    .output();
+    // Pure-ioctl EEE disable on switch ports (zero subprocesses)
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock >= 0 {
+        for swp in ["wan", "lan1", "lan2", "lan3"] {
+            if !Path::new(&format!("/sys/class/net/{swp}")).is_dir() {
+                continue;
             }
+            let mut eee = EthtoolEee {
+                cmd: ETHTOOL_GEEE,
+                supported: 0,
+                advertised: 0,
+                lp_advertised: 0,
+                eee_active: 0,
+                eee_enabled: 0,
+                tx_lpi_enabled: 0,
+                tx_lpi_timer: 0,
+                reserved: [0; 2],
+            };
+            if ethtool_ioctl(sock, swp, &mut eee as *mut EthtoolEee as *mut libc::c_void)
+                && eee.eee_enabled != 0
+            {
+                eee.cmd = ETHTOOL_SEEE;
+                eee.eee_enabled = 0;
+                eee.tx_lpi_enabled = 0;
+                let _ = ethtool_ioctl(sock, swp, &mut eee as *mut EthtoolEee as *mut libc::c_void);
+            }
+        }
+        unsafe {
+            libc::close(sock);
         }
     }
 }
 
-fn pause_enabled(output: &str) -> bool {
-    output.lines().any(|line| {
-        let t = line.trim();
-        t.ends_with("on")
-            && (t.starts_with("Autonegotiate:")
-                || t.starts_with("RX:")
-                || t.starts_with("TX:")
-                || t.starts_with("RX negotiated:")
-                || t.starts_with("TX negotiated:"))
-    })
-}
-
 fn apply_switch_pause_off() {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock < 0 {
+        return;
+    }
     for swp in ["wan", "lan1", "lan2", "lan3"] {
         if !Path::new(&format!("/sys/class/net/{swp}")).is_dir() {
             continue;
         }
-        if let Ok(out) = Command::new("ethtool").args(["-a", swp]).output() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if pause_enabled(&txt) {
-                let _ = Command::new("ethtool")
-                    .args(["-A", swp, "autoneg", "off", "rx", "off", "tx", "off"])
-                    .output();
-            }
+        let mut pause = EthtoolPauseparam {
+            cmd: ETHTOOL_GPAUSEPARAM,
+            autoneg: 0,
+            rx_pause: 0,
+            tx_pause: 0,
+        };
+        if ethtool_ioctl(
+            sock,
+            swp,
+            &mut pause as *mut EthtoolPauseparam as *mut libc::c_void,
+        ) && (pause.autoneg != 0 || pause.rx_pause != 0 || pause.tx_pause != 0)
+        {
+            pause.cmd = ETHTOOL_SPAUSEPARAM;
+            pause.autoneg = 0;
+            pause.rx_pause = 0;
+            pause.tx_pause = 0;
+            let _ = ethtool_ioctl(
+                sock,
+                swp,
+                &mut pause as *mut EthtoolPauseparam as *mut libc::c_void,
+            );
         }
+    }
+    unsafe {
+        libc::close(sock);
     }
 }
 
@@ -404,6 +478,15 @@ pub fn set_role(role: &str) -> Result<(), &'static str> {
     let _ = uci::set("system.@system[0].nr3053_role", role);
     let _ = uci::commit("system");
     sync_turboacc_uci(role);
+    if Path::new(DNSD_INIT).exists() {
+        if role == "ap" {
+            let _ = Command::new(DNSD_INIT).arg("stop").status();
+            let _ = Command::new(DNSD_INIT).arg("disable").status();
+        } else if uci::get("dhcp.@dnsmasq[0].port").as_deref() == Some("5353") {
+            let _ = Command::new(DNSD_INIT).arg("enable").status();
+            let _ = Command::new(DNSD_INIT).arg("start").status();
+        }
+    }
     apply_all(false);
     print_status();
     Ok(())
@@ -419,6 +502,26 @@ pub fn toggle_stealth_led() {
     apply_leds(next);
 }
 
+fn format_local_time_now() -> String {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return "unknown".to_string();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
 pub fn write_manual_snapshot() {
     let _ = fs::create_dir_all(SNAPSHOT_DIR);
     if let Ok(meta) = fs::metadata(SNAPSHOT_FILE) {
@@ -427,28 +530,12 @@ pub fn write_manual_snapshot() {
         }
     }
 
-    let now = Command::new("date")
-        .arg("+%Y-%m-%d %H:%M:%S")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-
+    let now = format_local_time_now();
     let uptime = read_first_line("/proc/uptime");
     let temp_mc = gpio::read_temp_mc();
     let hnat = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
     let mem_avail = read_mem_available_mb();
-    let dmesg_tail = Command::new("dmesg")
-        .output()
-        .ok()
-        .map(|o| {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            let lines: Vec<&str> = txt.lines().collect();
-            let start = lines.len().saturating_sub(50);
-            lines[start..].join("\n")
-        })
-        .unwrap_or_default();
+    let dmesg_tail = critlog::read_kmsg_tail(50);
 
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -636,22 +723,8 @@ mod tests {
     }
 
     #[test]
-    fn pause_parser_detects_autoneg_and_negotiated() {
-        let on_sample = "\
-Pause parameters for wan:
-Autonegotiate:\ton
-RX:\t\toff
-TX:\t\toff
-RX negotiated:\ton
-TX negotiated:\ton
-";
-        assert!(pause_enabled(on_sample));
-        let off_sample = "\
-Pause parameters for wan:
-Autonegotiate:\toff
-RX:\t\toff
-TX:\t\toff
-";
-        assert!(!pause_enabled(off_sample));
+    fn ethtool_abi_struct_sizes_match_linux_uapi() {
+        assert_eq!(size_of::<EthtoolPauseparam>(), 16);
+        assert_eq!(size_of::<EthtoolEee>(), 40);
     }
 }

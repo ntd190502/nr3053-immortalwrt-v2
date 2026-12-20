@@ -7,16 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::monitor;
+use crate::{monitor, syslog};
 
 const GPIOCHIP_PATH: &str = "/dev/gpiochip0";
 const GPIO14_LINE: u32 = 14;
 const SYSFS_GPIO_LEGACY: u32 = 526;
 const SENSOR_PATH: &str = "/sys/class/thermal/thermal_zone0/temp";
-
-const PWM_CHIP: &str = "/sys/class/pwm/pwmchip0";
-const PWM_CH: &str = "/sys/class/pwm/pwmchip0/pwm0";
-const PWM_PERIOD_NS: u32 = 40_000; // 25 kHz quiet fan frequency
 
 const TEMP_ON_MC: i32 = 50_000;
 const TEMP_OFF_MC: i32 = 40_000;
@@ -202,67 +198,6 @@ impl Drop for GpioBackend {
     }
 }
 
-struct PwmFan {
-    active: bool,
-    last_duty_pct: u32,
-}
-
-impl PwmFan {
-    fn open() -> Self {
-        if !Path::new(PWM_CH).is_dir() && Path::new(PWM_CHIP).is_dir() {
-            let _ = fs::write(format!("{PWM_CHIP}/export"), "0\n");
-        }
-        if !Path::new(PWM_CH).is_dir() {
-            return Self {
-                active: false,
-                last_duty_pct: 0,
-            };
-        }
-        let _ = fs::write(format!("{PWM_CH}/period"), format!("{PWM_PERIOD_NS}\n"));
-        let _ = fs::write(format!("{PWM_CH}/duty_cycle"), "0\n");
-        let _ = fs::write(format!("{PWM_CH}/enable"), "1\n");
-        Self {
-            active: true,
-            last_duty_pct: 0,
-        }
-    }
-
-    fn set_temp(&mut self, temp_mc: i32) {
-        if !self.active {
-            return;
-        }
-        let pct = pwm_duty_percent(temp_mc);
-        if pct == self.last_duty_pct {
-            return;
-        }
-        let duty_ns = (PWM_PERIOD_NS * pct) / 100;
-        if fs::write(format!("{PWM_CH}/duty_cycle"), format!("{duty_ns}\n")).is_ok() {
-            self.last_duty_pct = pct;
-        }
-    }
-}
-
-impl Drop for PwmFan {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::write(format!("{PWM_CH}/duty_cycle"), "0\n");
-            let _ = fs::write(format!("{PWM_CH}/enable"), "0\n");
-        }
-    }
-}
-
-pub fn pwm_duty_percent(temp_mc: i32) -> u32 {
-    if temp_mc >= 60_000 {
-        100
-    } else if temp_mc >= 50_000 {
-        65
-    } else if temp_mc >= 40_000 {
-        35
-    } else {
-        0
-    }
-}
-
 pub fn read_temp_mc() -> i32 {
     fs::read_to_string(SENSOR_PATH)
         .ok()
@@ -287,18 +222,14 @@ pub fn force_off() {
 fn check_thermal_guardian(temp_mc: i32, throttled: &mut bool) {
     if !*throttled && temp_mc >= TEMP_GUARD_HIGH_MC {
         *throttled = true;
-        let _ = Command::new("logger")
-            .args([
-                "-p",
-                "kern.crit",
-                "-t",
-                "nr3053d",
-                &format!(
-                    "Thermal Guardian: SoC {} C >= 85 C, throttling Wi-Fi TX power to 50%",
-                    temp_mc / 1000
-                ),
-            ])
-            .status();
+        syslog::log(
+            syslog::LOG_KERN,
+            syslog::LOG_CRIT,
+            &format!(
+                "Thermal Guardian: SoC {} C >= 85 C, throttling Wi-Fi TX power to 50%",
+                temp_mc / 1000
+            ),
+        );
         for iface in ["ra0", "rax0"] {
             if Path::new(&format!("/sys/class/net/{iface}")).is_dir() {
                 let _ = Command::new("iwpriv")
@@ -312,18 +243,14 @@ fn check_thermal_guardian(temp_mc: i32, throttled: &mut bool) {
         ));
     } else if *throttled && temp_mc > 0 && temp_mc <= TEMP_GUARD_RECOVER_MC {
         *throttled = false;
-        let _ = Command::new("logger")
-            .args([
-                "-p",
-                "kern.notice",
-                "-t",
-                "nr3053d",
-                &format!(
-                    "Thermal Guardian: SoC cooled to {} C <= 70 C, restoring Wi-Fi TX power to 100%",
-                    temp_mc / 1000
-                ),
-            ])
-            .status();
+        syslog::log(
+            syslog::LOG_KERN,
+            syslog::LOG_NOTICE,
+            &format!(
+                "Thermal Guardian: SoC cooled to {} C <= 70 C, restoring Wi-Fi TX power to 100%",
+                temp_mc / 1000
+            ),
+        );
         for iface in ["ra0", "rax0"] {
             if Path::new(&format!("/sys/class/net/{iface}")).is_dir() {
                 let _ = Command::new("iwpriv")
@@ -336,7 +263,6 @@ fn check_thermal_guardian(temp_mc: i32, throttled: &mut bool) {
 
 pub fn run_mode(mode: &str, shutdown: &AtomicBool, is_daemon: bool) {
     let mut gpio_dev: Option<GpioBackend> = None;
-    let mut pwm_fan: Option<PwmFan> = None;
     let mut fan_on = false;
 
     match mode {
@@ -351,10 +277,6 @@ pub fn run_mode(mode: &str, shutdown: &AtomicBool, is_daemon: bool) {
             Ok(d) => gpio_dev = Some(d),
             Err(e) => eprintln!("nr3053d: failed to initialize GPIO14 fan control: {e}"),
         },
-        "pwm_auto" => {
-            force_off();
-            pwm_fan = Some(PwmFan::open());
-        }
         _ => {
             force_off();
             if !is_daemon {
@@ -386,16 +308,12 @@ pub fn run_mode(mode: &str, shutdown: &AtomicBool, is_daemon: bool) {
                         fan_on = false;
                     }
                 }
-            } else if mode == "pwm_auto" {
-                if let Some(ref mut pwm) = pwm_fan {
-                    pwm.set_temp(temp);
-                }
             }
         }
         thread::sleep(Duration::from_millis(POLL_STEP_MS));
         ticks += 1;
     }
-    // Drop drives GPIO14 LOW / disables PWM cleanly
+    // Drop drives GPIO14 LOW cleanly
 }
 
 #[cfg(test)]
@@ -410,13 +328,5 @@ mod tests {
         assert_eq!(size_of::<GpioV2LineConfigAttribute>(), 24);
         assert_eq!(size_of::<GpioV2LineConfig>(), 272);
         assert_eq!(size_of::<GpioV2LineRequest>(), 592);
-    }
-
-    #[test]
-    fn pwm_curve_steps_correctly() {
-        assert_eq!(pwm_duty_percent(35_000), 0);
-        assert_eq!(pwm_duty_percent(40_000), 35);
-        assert_eq!(pwm_duty_percent(50_000), 65);
-        assert_eq!(pwm_duty_percent(60_000), 100);
     }
 }
