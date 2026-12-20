@@ -42,7 +42,6 @@ pub struct MmapFilterDb {
     allow_count: usize,
     block_count: usize,
     blob_off: usize,
-    blob_len: usize,
     sha256_prefix: String,
 }
 
@@ -187,7 +186,6 @@ impl MmapFilterDb {
             allow_count,
             block_count,
             blob_off,
-            blob_len,
             sha256_prefix,
         })
     }

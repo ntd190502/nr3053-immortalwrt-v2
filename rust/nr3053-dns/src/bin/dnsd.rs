@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -229,15 +229,12 @@ impl DnsCache {
     }
 
     fn insert(&mut self, key: (String, u16, u16), packet: Vec<u8>, ttl_secs: u32, now: Instant) {
-        if self.map.contains_key(&key) {
-            self.map.insert(
-                key,
-                CacheEntry {
-                    packet,
-                    inserted_at: now,
-                    ttl_secs,
-                },
-            );
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = CacheEntry {
+                packet,
+                inserted_at: now,
+                ttl_secs,
+            };
             return;
         }
         while self.map.len() >= self.capacity {
@@ -554,7 +551,7 @@ fn extract_min_ttl(pkt: &[u8], default_min: u32, default_max: u32) -> u32 {
         let ttl = u32::from_be_bytes([pkt[pos + 4], pkt[pos + 5], pkt[pos + 6], pkt[pos + 7]]);
         let rdlen = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
         min_ttl = min_ttl.min(ttl);
-        pos = pos + 10 + rdlen;
+        pos += 10 + rdlen;
     }
     if min_ttl == u32::MAX {
         default_min
@@ -587,7 +584,7 @@ fn rewrite_answer_ttls(pkt: &mut [u8], new_ttl: u32) {
         }
         pkt[pos + 4..pos + 8].copy_from_slice(&ttl_bytes);
         let rdlen = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
-        pos = pos + 10 + rdlen;
+        pos += 10 + rdlen;
     }
 }
 
@@ -1361,9 +1358,6 @@ fn main() {
     for h in handles {
         let _ = h.join();
     }
-    // Satisfy unused import lint when RawFd / FromRawFd isn't invoked directly
-    let _ = std::marker::PhantomData::<fn(RawFd) -> TcpStream>;
-    let _ = TcpStream::from_raw_fd;
 }
 
 #[cfg(test)]
