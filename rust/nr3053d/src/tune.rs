@@ -1,9 +1,10 @@
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{critlog, gpio, uci};
 
@@ -314,7 +315,9 @@ fn apply_hnat(role: &str, force_settings: bool) {
         if cur_hook != "disabled" && cur_hook != "0" {
             write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "0\n");
         }
-        write_if_exists(&format!("{HNAT_DIR}/qos_toggle"), "0\n");
+        if force_settings {
+            write_if_exists(&format!("{HNAT_DIR}/qos_toggle"), "0\n");
+        }
         return;
     }
 
@@ -501,24 +504,96 @@ pub fn toggle_stealth_led() {
     apply_leds(next);
 }
 
-fn format_local_time_now() -> String {
-    unsafe {
-        let mut t: libc::time_t = 0;
-        libc::time(&mut t);
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return "unknown".to_string();
-        }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        )
+fn parse_posix_tz_offset_secs(raw: &str) -> i64 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
     }
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    if bytes[0] == b'<' {
+        match s.find('>') {
+            Some(end) => idx = end + 1,
+            None => return 0,
+        }
+    } else {
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+    }
+    if idx >= bytes.len() {
+        return 0;
+    }
+
+    let mut sign: i64 = -1;
+    if bytes[idx] == b'-' {
+        sign = 1;
+        idx += 1;
+    } else if bytes[idx] == b'+' {
+        sign = -1;
+        idx += 1;
+    }
+
+    let rest = &s[idx..];
+    let num_end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != ':')
+        .unwrap_or(rest.len());
+    let num_str = &rest[..num_end];
+    if num_str.is_empty() {
+        return 0;
+    }
+
+    let mut parts = num_str.split(':');
+    let hours: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mins: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let secs: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    sign * (hours * 3600 + mins * 60 + secs)
+}
+
+fn read_system_tz_offset_secs() -> i64 {
+    if let Ok(tz) = env::var("TZ") {
+        if !tz.trim().is_empty() {
+            return parse_posix_tz_offset_secs(&tz);
+        }
+    }
+    for path in ["/etc/TZ", "/tmp/TZ"] {
+        if let Ok(tz) = fs::read_to_string(path) {
+            if !tz.trim().is_empty() {
+                return parse_posix_tz_offset_secs(&tz);
+            }
+        }
+    }
+    0
+}
+
+fn format_ymd_hms_at(unix_secs: u64, offset_secs: i64) -> String {
+    let local = (unix_secs as i64).saturating_add(offset_secs);
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400);
+    let h = sod / 3600;
+    let m = (sod % 3600) / 60;
+    let s = sod % 60;
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(mo <= 2);
+    format!("{yr:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
+}
+
+fn format_local_time_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_ymd_hms_at(secs, read_system_tz_offset_secs())
 }
 
 pub fn write_manual_snapshot() {
@@ -725,5 +800,12 @@ mod tests {
     fn ethtool_abi_struct_sizes_match_linux_uapi() {
         assert_eq!(size_of::<EthtoolPauseparam>(), 16);
         assert_eq!(size_of::<EthtoolEee>(), 40);
+    }
+
+    #[test]
+    fn ymd_hms_formats_openwrt_ict7_timezone() {
+        let off = parse_posix_tz_offset_secs("ICT-7\n");
+        assert_eq!(off, 25_200);
+        assert_eq!(format_ymd_hms_at(1_797_839_659, off), "2026-12-21 14:54:19");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nr3053-dns"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 description = "Split-engine static Rust DNS filter compiler (88.3) & mmap DoT resolver (88.1)"
 

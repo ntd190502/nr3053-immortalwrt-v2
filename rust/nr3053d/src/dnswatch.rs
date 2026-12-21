@@ -1,6 +1,8 @@
+use std::fs;
+use std::io::Write;
 use std::net::UdpSocket;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -73,59 +75,70 @@ fn active_dns_service_script() -> Option<&'static str> {
     None
 }
 
+/// Extract existing `return` bypass rules from `dns_hijack` chain output or config file.
+pub fn extract_bypass_rules(nft_text: &str) -> Vec<String> {
+    let mut rules = Vec::new();
+    for raw in nft_text.lines() {
+        let line = raw.trim().trim_end_matches(';');
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("table ")
+            || line.starts_with("chain ")
+            || line.starts_with("type ")
+            || line == "{"
+            || line == "}"
+            || line.contains("redirect")
+        {
+            continue;
+        }
+        if line.contains(" return") || line.ends_with("return") {
+            rules.push(line.to_string());
+        }
+    }
+    rules
+}
+
+pub fn build_failsafe_nft_batch(bypass_rules: &[String]) -> String {
+    let mut out = String::from("flush chain inet fw4 dns_hijack\n");
+    for rule in bypass_rules {
+        out.push_str("add rule inet fw4 dns_hijack ");
+        out.push_str(rule);
+        out.push('\n');
+    }
+    out.push_str(
+        "add rule inet fw4 dns_hijack iifname { \"br-lan\", \"br-home\" } \
+meta nfproto { ipv4, ipv6 } meta l4proto { tcp, udp } th dport 53 \
+redirect to :5353 comment \"nr3053d DNS failsafe to dnsmasq\"\n",
+    );
+    out
+}
+
 fn activate_failsafe_dns() {
-    let _ = Command::new("nft")
-        .args(["flush", "chain", "inet", "fw4", "dns_hijack"])
-        .status();
-    let _ = Command::new("nft")
-        .args([
-            "add",
-            "rule",
-            "inet",
-            "fw4",
-            "dns_hijack",
-            "ip",
-            "saddr",
-            "192.168.88.3",
-            "return",
-            "comment",
-            "\"Bypass Box 88.3 DNS intercept\"",
-        ])
-        .status();
-    let _ = Command::new("nft")
-        .args([
-            "add",
-            "rule",
-            "inet",
-            "fw4",
-            "dns_hijack",
-            "iifname",
-            "{",
-            "\"br-lan\",",
-            "\"br-home\"",
-            "}",
-            "meta",
-            "nfproto",
-            "{",
-            "ipv4,",
-            "ipv6",
-            "}",
-            "meta",
-            "l4proto",
-            "{",
-            "tcp,",
-            "udp",
-            "}",
-            "th",
-            "dport",
-            "53",
-            "redirect",
-            "to",
-            ":5353",
-            "comment",
-            "\"nr3053d DNS failsafe to dnsmasq\"",
-        ])
-        .status();
+    let live = Command::new("nft")
+        .args(["list", "chain", "inet", "fw4", "dns_hijack"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mut bypass = extract_bypass_rules(&live);
+    if bypass.is_empty() {
+        if let Ok(cfg) = fs::read_to_string("/etc/nftables.d/20-dns-hijack.nft") {
+            bypass = extract_bypass_rules(&cfg);
+        }
+    }
+    let batch = build_failsafe_nft_batch(&bypass);
+    if let Ok(mut child) = Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(batch.as_bytes());
+        }
+        let _ = child.wait();
+    }
     syslog::log(
         syslog::LOG_KERN,
         syslog::LOG_CRIT,
@@ -258,5 +271,24 @@ mod tests {
         assert!(!is_valid_dns_reply(&resp, 0x1234));
         resp[2] = 0x01;
         assert!(!is_valid_dns_reply(&resp, 0xABCD));
+    }
+
+    #[test]
+    fn failsafe_batch_preserves_mac_and_ipv4_bypass_rules() {
+        let sample = "\
+table inet fw4 {
+\tchain dns_hijack {
+\t\ttype nat hook prerouting priority dstnat - 1; policy accept;
+\t\tether saddr 7e:8f:7e:35:23:7b return comment \"Bypass MAC\"
+\t\tip saddr 192.168.88.3 return comment \"Bypass IPv4\"
+\t\tiifname { \"br-lan\", \"br-home\" } th dport 53 redirect to :53
+\t}
+}";
+        let bypass = extract_bypass_rules(sample);
+        assert_eq!(bypass.len(), 2);
+        let batch = build_failsafe_nft_batch(&bypass);
+        assert!(batch.contains("ether saddr 7e:8f:7e:35:23:7b return"));
+        assert!(batch.contains("ip saddr 192.168.88.3 return"));
+        assert!(batch.contains("redirect to :5353"));
     }
 }

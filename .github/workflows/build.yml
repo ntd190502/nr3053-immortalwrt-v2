@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v4.0 Silicon Max NR3053 (Aurora + Rust nr3053d & nr3053-dns)
+name: Build ImmortalWrt 25.12 v4.1 Silicon Max NR3053 (Aurora + Rust nr3053d & nr3053-dns)
 
 on:
   workflow_dispatch:
@@ -125,18 +125,18 @@ jobs:
       - name: 7. Upload Rust static binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nr3053-v4-rust-binaries
+          name: nr3053-v4.1-rust-binaries
           path: dist-rust/*
           retention-days: 14
 
   build-firmware:
-    name: Build NR3053 v4 Firmware + U-Boot + APK Feed
+    name: Build NR3053 v4.1 Firmware + U-Boot + APK Feed
     needs: build-rust
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
     steps:
-      - name: 1. Checkout NR3053 v4 overlay repo
+      - name: 1. Checkout NR3053 v4.1 overlay repo
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -144,7 +144,7 @@ jobs:
       - name: 2. Download verified Rust binaries
         uses: actions/download-artifact@v4
         with:
-          name: nr3053-v4-rust-binaries
+          name: nr3053-v4.1-rust-binaries
           path: bin-overlay/
 
       - name: 3. Free runner disk space
@@ -211,7 +211,7 @@ jobs:
           mk.write_text(txt, encoding="utf-8")
           PY
 
-          # Fix upstream mtkhqos anonymous section + mtwifi-cfg TWT/IGMP Snooping/ITxBfEn defaults
+          # Fix upstream mtkhqos anonymous section + mtwifi-cfg TWT/IGMP Snooping/ITxBfEn/MuMimoDl defaults
           python3 - <<'PY'
           from pathlib import Path
 
@@ -231,6 +231,16 @@ jobs:
                   '"IgmpSnEnable": "0",',
                   '"IgmpSnEnable": "1",',
               ),
+              (
+                  Path("immortalwrt/package/mtk/applications/mtwifi-cfg-ucode/files/usr/share/schema/mtwifi/dat-defs.json"),
+                  '"MuMimoDlEnable": "0",',
+                  '"MuMimoDlEnable": "1",',
+              ),
+              (
+                  Path("immortalwrt/package/mtk/applications/mtwifi-cfg-ucode/files/usr/share/ucode/mtwifi/converter.uc"),
+                  'if (conf.mu_beamformer) {\n\t\tdat.ETxBfEnCond = "1";\n\t\tdat.ITxBfEn = "0";',
+                  'if (conf.mu_beamformer) {\n\t\tdat.ETxBfEnCond = "1";\n\t\tdat.ITxBfEn = "1";',
+              ),
           ]
           for path, old, new in patches:
               txt = path.read_text(encoding="utf-8")
@@ -238,12 +248,6 @@ jobs:
                   raise SystemExit(f"Expected 1 occurrence of {old!r} in {path}, found {txt.count(old)}")
               path.write_text(txt.replace(old, new, 1), encoding="utf-8")
               print(f"Patched {path}")
-
-          dat_defs = Path("immortalwrt/package/mtk/applications/mtwifi-cfg-ucode/files/usr/share/schema/mtwifi/dat-defs.json")
-          dtxt = dat_defs.read_text(encoding="utf-8")
-          if '"ITxBfEn": "0",' in dtxt:
-              dat_defs.write_text(dtxt.replace('"ITxBfEn": "0",', '"ITxBfEn": "1",', 1), encoding="utf-8")
-              print("Patched ITxBfEn=1 in dat-defs.json")
           PY
 
           # Copy unlocked DTS (USB3 eFuse + PPE0-only + Ramoops + sdmc,nr3053)
@@ -397,15 +401,15 @@ jobs:
       - name: 14. Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nr3053-v4-aurora-release
+          name: nr3053-v4.1-aurora-release
           path: dist/
           retention-days: 14
 
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v4.0-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v4.0 Silicon Max + Aurora + Rust (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v4.1-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v4.1 Silicon Max + Aurora + Rust (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

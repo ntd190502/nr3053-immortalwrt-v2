@@ -85,6 +85,7 @@ for dat in /etc/wireless/mediatek/mt7981.dbdc.b0.dat /etc/wireless/mediatek/mt79
 	set_dat_kv "$dat" "RRMEnable" "1"
 	set_dat_kv "$dat" "WNMEnable" "1"
 	set_dat_kv "$dat" "ITxBfEn" "1"
+	set_dat_kv "$dat" "MuMimoDlEnable" "1"
 done
 set_dat_kv /etc/wireless/mediatek/mt7981.dbdc.b1.dat "FtSupport" "1"
 if [ -f /etc/config/wireless ]; then

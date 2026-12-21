@@ -85,9 +85,6 @@ pub fn run_listener(shutdown: &AtomicBool) {
                 tune::apply_dynamic_netdev_tuning();
                 drain_netlink(fd, &mut buf);
             }
-        } else {
-            // Brief yield only when idle timeout hit
-            thread::sleep(Duration::from_millis(10));
         }
 
         if let Some(since) = pending_since {

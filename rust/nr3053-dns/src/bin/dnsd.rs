@@ -4,14 +4,15 @@ use std::fs;
 use std::io::{Read, Write};
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use nr3053_dns::fdb::{FilterDecision, MmapFilterDb};
+use nr3053_dns::tz::{format_hms_at, read_system_tz_offset_secs, unix_now_secs};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
@@ -258,6 +259,7 @@ impl DnsCache {
 
 #[derive(Clone)]
 struct QueryLogItem {
+    ts: u64,
     time: String,
     client: String,
     domain: String,
@@ -268,6 +270,7 @@ struct QueryLogItem {
 
 struct StatsState {
     started_at: Instant,
+    tz_offset_secs: AtomicI64,
     total_queries: AtomicU64,
     blocked_queries: AtomicU64,
     cache_hits: AtomicU64,
@@ -282,6 +285,7 @@ impl StatsState {
     fn new() -> Self {
         Self {
             started_at: Instant::now(),
+            tz_offset_secs: AtomicI64::new(read_system_tz_offset_secs()),
             total_queries: AtomicU64::new(0),
             blocked_queries: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
@@ -294,7 +298,8 @@ impl StatsState {
     }
 
     fn record(&self, client: &str, domain: &str, qtype: u16, status: &str, ms: u64) {
-        let now_str = format_hms_now();
+        let ts = unix_now_secs();
+        let now_str = format_hms_at(ts, self.tz_offset_secs.load(Ordering::Relaxed));
         if status == "BLOCKED" {
             let mut top = self.top_blocked.lock().unwrap();
             if top.len() > 2048 && !top.contains_key(domain) {
@@ -307,6 +312,7 @@ impl StatsState {
             rec.pop_back();
         }
         rec.push_front(QueryLogItem {
+            ts,
             time: now_str,
             client: client.to_string(),
             domain: domain.to_string(),
@@ -409,23 +415,25 @@ struct SharedState {
     dot: DotPool,
 }
 
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+const MAX_TCP_CLIENTS: usize = 32;
+static ACTIVE_TCP_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+struct TcpClientGuard;
+
+impl Drop for TcpClientGuard {
+    fn drop(&mut self) {
+        ACTIVE_TCP_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
-fn format_hms_now() -> String {
-    unsafe {
-        let mut t: libc::time_t = 0;
-        libc::time(&mut t);
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return "00:00:00".to_string();
-        }
-        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
-    }
+fn poll_readable(fd: RawFd, timeout_ms: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
 }
 
 fn qtype_name(qt: u16) -> &'static str {
@@ -1025,38 +1033,51 @@ fn serve_udp_v6(fd: RawFd, state: Arc<SharedState>) {
 
 fn serve_tcp_dns(listener: TcpListener, state: Arc<SharedState>) {
     let _ = listener.set_nonblocking(true);
+    let lfd = listener.as_raw_fd();
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut stream, peer)) => {
-                let st = Arc::clone(&state);
-                thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                    let client_ip = peer.ip().to_string();
-                    let mut len_buf = [0u8; 2];
-                    while stream.read_exact(&mut len_buf).is_ok() {
-                        let qlen = u16::from_be_bytes(len_buf) as usize;
-                        if !(12..=4096).contains(&qlen) {
-                            break;
-                        }
-                        let mut qbuf = vec![0u8; qlen];
-                        if stream.read_exact(&mut qbuf).is_err() {
-                            break;
-                        }
-                        let reply = handle_dns_packet(&st, &qbuf, &client_ip);
-                        let mut out = Vec::with_capacity(2 + reply.len());
-                        out.extend_from_slice(&(reply.len() as u16).to_be_bytes());
-                        out.extend_from_slice(&reply);
-                        if stream.write_all(&out).is_err() {
-                            break;
-                        }
+        if !poll_readable(lfd, 1000) {
+            continue;
+        }
+        loop {
+            match listener.accept() {
+                Ok((mut stream, peer)) => {
+                    let prev = ACTIVE_TCP_CLIENTS.fetch_add(1, Ordering::Relaxed);
+                    if prev >= MAX_TCP_CLIENTS {
+                        ACTIVE_TCP_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+                        continue;
                     }
-                });
+                    let st = Arc::clone(&state);
+                    thread::spawn(move || {
+                        let _guard = TcpClientGuard;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let client_ip = peer.ip().to_string();
+                        let mut len_buf = [0u8; 2];
+                        while stream.read_exact(&mut len_buf).is_ok() {
+                            let qlen = u16::from_be_bytes(len_buf) as usize;
+                            if !(12..=4096).contains(&qlen) {
+                                break;
+                            }
+                            let mut qbuf = vec![0u8; qlen];
+                            if stream.read_exact(&mut qbuf).is_err() {
+                                break;
+                            }
+                            let reply = handle_dns_packet(&st, &qbuf, &client_ip);
+                            let mut out = Vec::with_capacity(2 + reply.len());
+                            out.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                            out.extend_from_slice(&reply);
+                            if stream.write_all(&out).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
+                    break;
+                }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -1113,7 +1134,8 @@ fn build_stats_json(state: &SharedState) -> String {
         rec.iter()
             .map(|r| {
                 format!(
-                    "{{\"time\":\"{}\",\"client\":\"{}\",\"domain\":\"{}\",\"qtype\":\"{}\",\"status\":\"{}\",\"ms\":{}}}",
+                    "{{\"ts\":{},\"time\":\"{}\",\"client\":\"{}\",\"domain\":\"{}\",\"qtype\":\"{}\",\"status\":\"{}\",\"ms\":{}}}",
+                    r.ts,
                     json_escape(&r.time),
                     json_escape(&r.client),
                     json_escape(&r.domain),
@@ -1150,75 +1172,86 @@ fn is_private_client(ip: IpAddr) -> bool {
 
 fn serve_http(listener: TcpListener, state: Arc<SharedState>) {
     let _ = listener.set_nonblocking(true);
+    let lfd = listener.as_raw_fd();
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut stream, peer)) => {
-                if !is_private_client(peer.ip()) {
-                    continue;
-                }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 2048];
-                let Ok(n) = stream.read(&mut buf) else {
-                    continue;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("/");
-
-                let (status, ctype, body): (&str, &str, Vec<u8>) = match (method, path) {
-                    ("GET", "/") | ("GET", "/index.html") => (
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        UI_HTML.as_bytes().to_vec(),
-                    ),
-                    ("GET", "/api/stats") => (
-                        "200 OK",
-                        "application/json",
-                        build_stats_json(&state).into_bytes(),
-                    ),
-                    ("POST", "/api/pause") => {
-                        if req
-                            .lines()
-                            .any(|l| l.eq_ignore_ascii_case("x-nr3053-ui: 1"))
-                        {
-                            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                            let secs: u64 = if body_part.contains(":0") { 0 } else { 300 };
-                            let until = if secs == 0 { 0 } else { unix_now_secs() + secs };
-                            state
-                                .stats
-                                .paused_until_unix
-                                .store(until, Ordering::Relaxed);
-                            ("200 OK", "application/json", b"{\"ok\":true}".to_vec())
-                        } else {
-                            (
-                                "403 Forbidden",
-                                "application/json",
-                                b"{\"ok\":false}".to_vec(),
-                            )
-                        }
+        if !poll_readable(lfd, 1000) {
+            continue;
+        }
+        loop {
+            match listener.accept() {
+                Ok((mut stream, peer)) => {
+                    if !is_private_client(peer.ip()) {
+                        continue;
                     }
-                    _ => ("404 Not Found", "text/plain", b"Not Found".to_vec()),
-                };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        continue;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
 
-                let hdr = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&body);
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = match (method, path) {
+                        ("GET", "/") | ("GET", "/index.html") => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            UI_HTML.as_bytes().to_vec(),
+                        ),
+                        ("GET", "/api/stats") => (
+                            "200 OK",
+                            "application/json",
+                            build_stats_json(&state).into_bytes(),
+                        ),
+                        ("POST", "/api/pause") => {
+                            if req
+                                .lines()
+                                .any(|l| l.eq_ignore_ascii_case("x-nr3053-ui: 1"))
+                            {
+                                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                                let secs: u64 = if body_part.contains(":0") { 0 } else { 300 };
+                                let until = if secs == 0 { 0 } else { unix_now_secs() + secs };
+                                state
+                                    .stats
+                                    .paused_until_unix
+                                    .store(until, Ordering::Relaxed);
+                                ("200 OK", "application/json", b"{\"ok\":true}".to_vec())
+                            } else {
+                                (
+                                    "403 Forbidden",
+                                    "application/json",
+                                    b"{\"ok\":false}".to_vec(),
+                                )
+                            }
+                        }
+                        _ => ("404 Not Found", "text/plain", b"Not Found".to_vec()),
+                    };
+
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
+                    break;
+                }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
 }
 
 fn load_db_into(state: &SharedState) {
+    state
+        .stats
+        .tz_offset_secs
+        .store(read_system_tz_offset_secs(), Ordering::Relaxed);
     match MmapFilterDb::open(&state.cfg.filter_bin) {
         Ok(db) => {
             let meta = db.meta();
@@ -1353,7 +1386,7 @@ fn main() {
         if RELOAD_FILTER.swap(false, Ordering::Relaxed) {
             load_db_into(&state);
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(500));
     }
 
     for h in handles {
