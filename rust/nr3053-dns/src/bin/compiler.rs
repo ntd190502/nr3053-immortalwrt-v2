@@ -97,6 +97,10 @@ fn parse_args() -> Config {
                     cfg.min_domains = v.parse().unwrap_or(50_000);
                 }
             }
+            "--version" | "-V" => {
+                println!("nr3053-dns-compiler {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             _ => {}
         }
         i += 1;

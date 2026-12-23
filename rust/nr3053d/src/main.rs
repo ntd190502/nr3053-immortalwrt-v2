@@ -63,6 +63,14 @@ fn main() {
         .and_then(|n| n.to_str())
         .unwrap_or("nr3053d");
 
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("{prog} {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     // Multi-call symlink dispatch for backwards compatibility with v1/v2 CLI paths
     match prog {
         "nr3053-role" => {

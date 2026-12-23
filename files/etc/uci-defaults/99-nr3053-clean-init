@@ -67,7 +67,7 @@ if uci -q get mtkhqos.global >/dev/null 2>&1; then
 	uci commit mtkhqos
 fi
 
-# 6. Enable Wi-Fi 6 Pro defaults (TWT, IGMP Snooping, 802.11k/v; 802.11r on 5G only for IoT compat)
+# 6. Enable Wi-Fi 6 Pro defaults (TWT, IGMP Snooping, 802.11k/v; keep FtSupport=0 for sae-mixed PMF stability)
 set_dat_kv() {
 	file="$1"
 	key="$2"
@@ -86,8 +86,11 @@ for dat in /etc/wireless/mediatek/mt7981.dbdc.b0.dat /etc/wireless/mediatek/mt79
 	set_dat_kv "$dat" "WNMEnable" "1"
 	set_dat_kv "$dat" "ITxBfEn" "1"
 	set_dat_kv "$dat" "MuMimoDlEnable" "1"
+	set_dat_kv "$dat" "FtSupport" "0"
 done
-set_dat_kv /etc/wireless/mediatek/mt7981.dbdc.b1.dat "FtSupport" "1"
+if [ -f /etc/wireless/mediatek/DBDC_card0.dat ]; then
+	set_dat_kv /etc/wireless/mediatek/DBDC_card0.dat "FtSupport" "0;0;"
+fi
 if [ -f /etc/config/wireless ]; then
 	twt_dirty=0
 	for dev in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do

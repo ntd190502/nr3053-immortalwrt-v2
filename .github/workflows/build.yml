@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 v4.1 Silicon Max NR3053 (Aurora + Rust nr3053d & nr3053-dns)
+name: Build ImmortalWrt 25.12 v4.2 Silicon Max NR3053 (Aurora + Rust nr3053d & nr3053-dns)
 
 on:
   workflow_dispatch:
@@ -125,18 +125,18 @@ jobs:
       - name: 7. Upload Rust static binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nr3053-v4.1-rust-binaries
+          name: nr3053-v4.2-rust-binaries
           path: dist-rust/*
           retention-days: 14
 
   build-firmware:
-    name: Build NR3053 v4.1 Firmware + U-Boot + APK Feed
+    name: Build NR3053 v4.2 Firmware + U-Boot + APK Feed
     needs: build-rust
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
     steps:
-      - name: 1. Checkout NR3053 v4.1 overlay repo
+      - name: 1. Checkout NR3053 v4.2 overlay repo
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -144,7 +144,7 @@ jobs:
       - name: 2. Download verified Rust binaries
         uses: actions/download-artifact@v4
         with:
-          name: nr3053-v4.1-rust-binaries
+          name: nr3053-v4.2-rust-binaries
           path: bin-overlay/
 
       - name: 3. Free runner disk space
@@ -292,7 +292,9 @@ jobs:
           grep -Fxq "CONFIG_PACKAGE_kmod-lib-zstd=y" .config
           grep -Fxq "CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y" .config
           grep -Fxq "CONFIG_KERNEL_ZRAM_DEF_COMP_ZSTD=y" .config
-          grep -Fxq "CONFIG_PACKAGE_kmod-wireguard=m" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-wireguard=y" .config
+          grep -Fxq "CONFIG_PACKAGE_wireguard-tools=y" .config
+          grep -Fxq "CONFIG_PACKAGE_luci-proto-wireguard=y" .config
           ! grep -Fq "CONFIG_PACKAGE_wpad-openssl=y" .config
           ! grep -Fq "CONFIG_PACKAGE_urngd=y" .config
           ! grep -Fq "CONFIG_PACKAGE_luci-compat=y" .config
@@ -401,15 +403,15 @@ jobs:
       - name: 14. Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nr3053-v4.1-aurora-release
+          name: nr3053-v4.2-aurora-release
           path: dist/
           retention-days: 14
 
       - name: 15. Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v25.12-v4.1-${{ github.run_number }}
-          name: ImmortalWrt 25.12 v4.1 Silicon Max + Aurora + Rust (NR3053) #${{ github.run_number }}
+          tag_name: v25.12-v4.2-${{ github.run_number }}
+          name: ImmortalWrt 25.12 v4.2 Silicon Max + Aurora + Rust (NR3053) #${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: dist/*

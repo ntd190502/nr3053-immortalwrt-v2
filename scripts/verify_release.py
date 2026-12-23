@@ -36,6 +36,9 @@ REQUIRED_MANIFEST_PKGS = [
     "ethtool",
     "luci-app-mtwifi-cfg",
     "luci-app-turboacc-mtk",
+    "kmod-wireguard",
+    "wireguard-tools",
+    "luci-proto-wireguard",
 ]
 
 FORBIDDEN_MANIFEST_PKGS = [

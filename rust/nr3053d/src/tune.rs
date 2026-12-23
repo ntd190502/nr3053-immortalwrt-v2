@@ -16,6 +16,7 @@ const SNAPSHOT_FILE: &str = "/etc/critical_logs/manual-snapshot.log";
 const SNAPSHOT_BAK: &str = "/etc/critical_logs/manual-snapshot.log.1";
 const SNAPSHOT_MAX_BYTES: u64 = 262_144;
 const DNSD_INIT: &str = "/etc/init.d/nr3053-dnsd";
+const CONNTRACK_MAX_PATH: &str = "/proc/sys/net/netfilter/nf_conntrack_max";
 
 const SIOCETHTOOL: libc::c_ulong = 0x8946;
 const ETHTOOL_GPAUSEPARAM: u32 = 0x0000_0012;
@@ -445,6 +446,21 @@ fn apply_rps_xps() {
     }
 }
 
+fn desired_conntrack_max(role: &str) -> &'static str {
+    if role == "ap" {
+        "4096"
+    } else {
+        "65536"
+    }
+}
+
+fn apply_conntrack_max(role: &str) {
+    let target = desired_conntrack_max(role);
+    if Path::new(CONNTRACK_MAX_PATH).exists() && read_first_line(CONNTRACK_MAX_PATH) != target {
+        let _ = fs::write(CONNTRACK_MAX_PATH, format!("{target}\n"));
+    }
+}
+
 pub fn apply_all(sync_uci: bool) {
     let role = uci::get_role();
     let stealth = uci::get_stealth_led();
@@ -456,6 +472,7 @@ pub fn apply_all(sync_uci: bool) {
     if sync_uci {
         sync_turboacc_uci(&role);
     }
+    apply_conntrack_max(&role);
     apply_hnat(&role, true);
     apply_ethtool_and_cake();
     apply_switch_pause_off();
@@ -677,16 +694,7 @@ pub fn print_status() {
     let stealth = if uci::get_stealth_led() { "1" } else { "0" };
     let gpio14 = uci::get_gpio14_mode();
     let turboacc_fp = uci::get_or_default("turboacc.config.fastpath", "none");
-    let hqos = {
-        let live = read_first_line(&format!("{HNAT_DIR}/qos_toggle"));
-        if !live.is_empty() {
-            live
-        } else if hqos_uci_enabled() {
-            "1".to_string()
-        } else {
-            "0".to_string()
-        }
-    };
+    let hqos = if hqos_uci_enabled() { "1" } else { "0" };
     let hnat = {
         let v = read_first_line(&format!("{HNAT_DIR}/hook_toggle"));
         if v.is_empty() {
@@ -807,5 +815,11 @@ mod tests {
         let off = parse_posix_tz_offset_secs("ICT-7\n");
         assert_eq!(off, 25_200);
         assert_eq!(format_ymd_hms_at(1_797_839_659, off), "2026-12-21 14:54:19");
+    }
+
+    #[test]
+    fn conntrack_max_scales_by_role() {
+        assert_eq!(desired_conntrack_max("router"), "65536");
+        assert_eq!(desired_conntrack_max("ap"), "4096");
     }
 }

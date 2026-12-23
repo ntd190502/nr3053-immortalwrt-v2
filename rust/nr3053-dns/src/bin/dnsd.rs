@@ -1275,6 +1275,13 @@ fn load_db_into(state: &SharedState) {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("nr3053-dnsd {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("verify") {
         let path = args
             .get(2)
