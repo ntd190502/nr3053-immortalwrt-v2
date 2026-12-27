@@ -172,7 +172,22 @@ if uci -q get firewall.hnat_detect >/dev/null 2>&1; then
 	uci commit firewall
 fi
 
-# 10. Enable core clean services
+# 10. Enable core clean services & lock WAN against ISP modem DNS
+net_dirty=0
+if uci -q get network.wan >/dev/null 2>&1; then
+	uci set network.wan.peerdns='0'
+	if [ -z "$(uci -q get network.wan.dns)" ]; then
+		uci add_list network.wan.dns='1.1.1.1'
+		uci add_list network.wan.dns='8.8.8.8'
+	fi
+	net_dirty=1
+fi
+if uci -q get network.wan6 >/dev/null 2>&1; then
+	uci set network.wan6.peerdns='0'
+	net_dirty=1
+fi
+[ "$net_dirty" = "1" ] && uci commit network
+
 /etc/init.d/logram enable 2>/dev/null || true
 /etc/init.d/zram-airbag enable 2>/dev/null || true
 /etc/init.d/nr3053d enable 2>/dev/null || true
@@ -180,6 +195,12 @@ role="$(uci -q get system.@system[0].nr3053_role)"
 if [ "$role" = "ap" ]; then
 	/etc/init.d/nr3053-dnsd disable 2>/dev/null || true
 else
+	if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+		if ! uci -q get dhcp.@dnsmasq[0].rebind_domain | grep -qw 'msftncsi.com'; then
+			uci add_list dhcp.@dnsmasq[0].rebind_domain='msftncsi.com'
+			uci commit dhcp
+		fi
+	fi
 	/etc/init.d/nr3053-dnsd enable 2>/dev/null || true
 fi
 

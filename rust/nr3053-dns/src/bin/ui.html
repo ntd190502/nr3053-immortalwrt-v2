@@ -28,6 +28,8 @@ th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase}
 .st-blk{color:var(--bad);font-weight:600}
 .st-hit{color:var(--ok)}
 .st-dot{color:var(--acc)}
+.st-doh{color:#2dd4bf;font-weight:600}
+.st-wg{color:#c084fc;font-weight:600}
 .st-loc{color:var(--mut)}
 .st-err{color:var(--warn)}
 .box-title{font-size:14px;font-weight:700;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
@@ -87,8 +89,10 @@ async function refresh(){
       btn.textContent = 'Tạm dừng lọc 5p';
       btn.className = '';
     }
+    const shield = s.hijack_detected ? ' | SHIELD: HIJACK DETECTED (UDP bypassed)' : (s.poison_blocked ? ` | Poison blocked: ${s.poison_blocked}` : '');
+    const gw = s.wan_gateway ? ` | GW: ${s.wan_gateway}` : '';
     document.getElementById('dbInfo').textContent =
-      `filter.bin: ${s.block_count.toLocaleString()} block / ${s.allow_count.toLocaleString()} allow | SHA256: ${s.sha256_prefix||'-'} | Build: ${fmtAge(s.compiled_ts)}`;
+      `filter.bin: ${s.block_count.toLocaleString()} block / ${s.allow_count.toLocaleString()} allow | SHA256: ${s.sha256_prefix||'-'} | Build: ${fmtAge(s.compiled_ts)}${gw}${shield}`;
     document.getElementById('qTotal').textContent = s.total_queries.toLocaleString();
     document.getElementById('upInfo').textContent = `Uptime: ${Math.floor(s.uptime_secs/3600)}h ${Math.floor((s.uptime_secs%3600)/60)}m`;
     document.getElementById('qBlk').textContent = s.blocked_queries.toLocaleString();
@@ -96,12 +100,16 @@ async function refresh(){
     document.getElementById('qCache').textContent = s.cache_hits.toLocaleString();
     document.getElementById('qCachePct').textContent = (s.total_queries?((s.cache_hits*100/s.total_queries).toFixed(1)+'%'):'0%');
     document.getElementById('qLat').textContent = s.last_dot_ms+' ms';
-    document.getElementById('qUp').textContent = s.last_upstream||'-';
+    const extraUp = [];
+    if (s.doh_queries) extraUp.push(`DoH:${s.doh_queries}`);
+    if (s.wg_queries) extraUp.push(`WG:${s.wg_queries}`);
+    if (s.poison_blocked) extraUp.push(`Poison:${s.poison_blocked}`);
+    document.getElementById('qUp').textContent = (s.last_upstream||'-') + (extraUp.length ? ` (${extraUp.join(' ')})` : '');
 
     document.getElementById('topBody').innerHTML = (s.top_blocked||[]).map(x=>
       `<tr><td>${x.domain}</td><td>${x.hits}</td></tr>`).join('');
     document.getElementById('recBody').innerHTML = (s.recent||[]).map(x=>{
-      const cls = x.status==='BLOCKED'?'st-blk':x.status==='CACHE'?'st-hit':x.status==='DOT'?'st-dot':x.status==='LOCAL'?'st-loc':'st-err';
+      const cls = x.status==='BLOCKED'?'st-blk':x.status==='CACHE'?'st-hit':x.status==='DOT'?'st-dot':x.status==='DOH'?'st-doh':x.status==='WG'?'st-wg':x.status==='LOCAL'?'st-loc':'st-err';
       const tm = x.ts ? new Date(x.ts*1000).toLocaleTimeString('vi-VN',{hour12:false}) : x.time;
       return `<tr><td>${tm}</td><td>${x.client}</td><td>${x.domain}</td><td>${x.qtype}</td><td class="${cls}">${x.status}</td><td>${x.ms}</td></tr>`;
     }).join('');

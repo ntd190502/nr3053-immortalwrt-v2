@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::env;
+use std::ffi::CString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -17,9 +18,22 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 const UI_HTML: &str = include_str!("ui.html");
+const TLS_IDLE_TTL: Duration = Duration::from_secs(15);
+const TLS_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+const TLS_READ_TIMEOUT: Duration = Duration::from_millis(1200);
+const TLS_WRITE_TIMEOUT: Duration = Duration::from_millis(1000);
+const CB_FAIL_THRESHOLD: u32 = 2;
+const CB_COOLDOWN: Duration = Duration::from_secs(30);
+const HIJACK_LOCK_SECS: u64 = 300;
+const CANARY_INTERVAL_SECS: u32 = 120;
+const MAX_TCP_CLIENTS: usize = 32;
+const MAX_STALE_REFRESHES: usize = 8;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static RELOAD_FILTER: AtomicBool = AtomicBool::new(false);
+static ACTIVE_TCP_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_STALE_REFRESHES: AtomicUsize = AtomicUsize::new(0);
+static LAST_ALERT_UNIX: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn handle_sigterm(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::Relaxed);
@@ -47,10 +61,57 @@ fn install_signals() {
     }
 }
 
-#[derive(Clone)]
+fn init_syslog() {
+    static IDENT: &[u8] = b"nr3053-dnsd\0";
+    unsafe {
+        libc::openlog(
+            IDENT.as_ptr() as *const libc::c_char,
+            libc::LOG_PID,
+            libc::LOG_DAEMON,
+        );
+    }
+}
+
+fn syslog_msg(priority: libc::c_int, msg: &str) {
+    if let Ok(cmsg) = CString::new(msg.replace('\0', " ")) {
+        let fmt = c"%s";
+        unsafe {
+            libc::syslog(priority, fmt.as_ptr(), cmsg.as_ptr());
+        }
+    }
+    eprintln!("nr3053-dnsd: {msg}");
+}
+
+fn syslog_alert_ratelimited(priority: libc::c_int, msg: &str) {
+    let now = unix_now_secs();
+    let last = LAST_ALERT_UNIX.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 30
+        && LAST_ALERT_UNIX
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        syslog_msg(priority, msg);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DotUpstream {
     addr: SocketAddr,
     sni: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DohUpstream {
+    addr: SocketAddr,
+    sni: String,
+    path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WgUpstream {
+    Dot(DotUpstream),
+    Doh(DohUpstream),
+    Udp(SocketAddr),
 }
 
 #[derive(Clone)]
@@ -61,7 +122,12 @@ struct Config {
     filter_bin: PathBuf,
     local_dns: SocketAddr,
     dot_upstreams: Vec<DotUpstream>,
+    doh_upstreams: Vec<DohUpstream>,
+    wg_upstreams: Vec<WgUpstream>,
     udp_fallbacks: Vec<SocketAddr>,
+    anti_poison: bool,
+    canary_ip: Option<SocketAddr>,
+    rebind_allow: Vec<String>,
     cache_capacity: usize,
     cache_min_ttl: u32,
     cache_max_ttl: u32,
@@ -83,6 +149,10 @@ impl Default for Config {
                     sni: "cloudflare-dns.com".to_string(),
                 },
                 DotUpstream {
+                    addr: "1.0.0.1:853".parse().unwrap(),
+                    sni: "cloudflare-dns.com".to_string(),
+                },
+                DotUpstream {
                     addr: "8.8.8.8:853".parse().unwrap(),
                     sni: "dns.google".to_string(),
                 },
@@ -91,7 +161,37 @@ impl Default for Config {
                     sni: "dns.quad9.net".to_string(),
                 },
             ],
-            udp_fallbacks: vec!["1.1.1.1:53".parse().unwrap(), "8.8.8.8:53".parse().unwrap()],
+            doh_upstreams: vec![
+                DohUpstream {
+                    addr: "1.1.1.1:443".parse().unwrap(),
+                    sni: "cloudflare-dns.com".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+                DohUpstream {
+                    addr: "1.0.0.1:443".parse().unwrap(),
+                    sni: "cloudflare-dns.com".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+                DohUpstream {
+                    addr: "8.8.8.8:443".parse().unwrap(),
+                    sni: "dns.google".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+                DohUpstream {
+                    addr: "9.9.9.9:443".parse().unwrap(),
+                    sni: "dns.quad9.net".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+            ],
+            wg_upstreams: Vec::new(),
+            udp_fallbacks: vec![
+                "1.1.1.1:53".parse().unwrap(),
+                "8.8.8.8:53".parse().unwrap(),
+                "9.9.9.9:53".parse().unwrap(),
+            ],
+            anti_poison: true,
+            canary_ip: Some("198.51.100.1:53".parse().unwrap()),
+            rebind_allow: vec!["msftncsi.com".to_string()],
             cache_capacity: 4096,
             cache_min_ttl: 60,
             cache_max_ttl: 86400,
@@ -101,11 +201,61 @@ impl Default for Config {
     }
 }
 
-fn load_config(path: &Path) -> Config {
-    let mut cfg = Config::default();
-    let Ok(txt) = fs::read_to_string(path) else {
-        return cfg;
+fn parse_dot_upstream(raw: &str) -> Option<DotUpstream> {
+    let (ip_port, sni) = raw.trim().split_once('@')?;
+    let addr = ip_port.trim().parse().ok()?;
+    let sni = sni.trim();
+    if sni.is_empty() {
+        return None;
+    }
+    Some(DotUpstream {
+        addr,
+        sni: sni.to_string(),
+    })
+}
+
+fn parse_doh_upstream(raw: &str) -> Option<DohUpstream> {
+    let (ip_port, sni_path) = raw.trim().split_once('@')?;
+    let addr = ip_port.trim().parse().ok()?;
+    let sni_path = sni_path.trim();
+    let (sni, path) = match sni_path.split_once('/') {
+        Some((s, p)) => (s.trim(), format!("/{}", p.trim())),
+        None => (sni_path, "/dns-query".to_string()),
     };
+    if sni.is_empty() {
+        return None;
+    }
+    Some(DohUpstream {
+        addr,
+        sni: sni.to_string(),
+        path,
+    })
+}
+
+fn parse_wg_upstream(raw: &str) -> Option<WgUpstream> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("dot://") {
+        return parse_dot_upstream(rest).map(WgUpstream::Dot);
+    }
+    if let Some(rest) = s.strip_prefix("doh://") {
+        return parse_doh_upstream(rest).map(WgUpstream::Doh);
+    }
+    if let Some(rest) = s.strip_prefix("udp://") {
+        return rest.trim().parse().ok().map(WgUpstream::Udp);
+    }
+    if s.contains('@') {
+        if s.contains('/') {
+            parse_doh_upstream(s).map(WgUpstream::Doh)
+        } else {
+            parse_dot_upstream(s).map(WgUpstream::Dot)
+        }
+    } else {
+        s.parse().ok().map(WgUpstream::Udp)
+    }
+}
+
+fn parse_config_str(txt: &str) -> Config {
+    let mut cfg = Config::default();
     for raw in txt.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -127,29 +277,69 @@ fn load_config(path: &Path) -> Config {
                 }
             }
             "dot_upstreams" => {
-                let mut list = Vec::new();
-                for item in val.split(',') {
-                    if let Some((ip_port, sni)) = item.trim().split_once('@') {
-                        if let Ok(addr) = ip_port.trim().parse() {
-                            list.push(DotUpstream {
-                                addr,
-                                sni: sni.trim().to_string(),
-                            });
-                        }
-                    }
-                }
+                let list: Vec<DotUpstream> =
+                    val.split(',').filter_map(parse_dot_upstream).collect();
                 if !list.is_empty() {
                     cfg.dot_upstreams = list;
                 }
             }
-            "udp_fallbacks" => {
-                let list: Vec<SocketAddr> = val
-                    .split(',')
-                    .filter_map(|s| s.trim().parse().ok())
-                    .collect();
-                if !list.is_empty() {
-                    cfg.udp_fallbacks = list;
+            "doh_upstreams" => {
+                if val.is_empty()
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                {
+                    cfg.doh_upstreams.clear();
+                } else {
+                    let list: Vec<DohUpstream> =
+                        val.split(',').filter_map(parse_doh_upstream).collect();
+                    if !list.is_empty() {
+                        cfg.doh_upstreams = list;
+                    }
                 }
+            }
+            "wg_upstreams" => {
+                if val.is_empty()
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                {
+                    cfg.wg_upstreams.clear();
+                } else {
+                    cfg.wg_upstreams = val.split(',').filter_map(parse_wg_upstream).collect();
+                }
+            }
+            "udp_fallbacks" => {
+                if val.is_empty()
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                {
+                    cfg.udp_fallbacks.clear();
+                } else {
+                    let list: Vec<SocketAddr> = val
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect();
+                    if !list.is_empty() {
+                        cfg.udp_fallbacks = list;
+                    }
+                }
+            }
+            "anti_poison" => cfg.anti_poison = val != "0",
+            "canary_ip" => {
+                if val.is_empty()
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                {
+                    cfg.canary_ip = None;
+                } else if let Ok(addr) = val.parse() {
+                    cfg.canary_ip = Some(addr);
+                }
+            }
+            "rebind_allow" => {
+                cfg.rebind_allow = val
+                    .split(',')
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
             }
             "cache_capacity" => {
                 if let Ok(n) = val.parse() {
@@ -176,6 +366,259 @@ fn load_config(path: &Path) -> Config {
         }
     }
     cfg
+}
+
+fn load_config(path: &Path) -> Config {
+    match fs::read_to_string(path) {
+        Ok(txt) => parse_config_str(&txt),
+        Err(_) => Config::default(),
+    }
+}
+
+fn detect_wan_gateway() -> Option<Ipv4Addr> {
+    let txt = fs::read_to_string("/proc/net/route").ok()?;
+    for line in txt.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let iface = cols[0];
+        if iface == "lo" || iface.starts_with("wg") {
+            continue;
+        }
+        let dest = cols[1];
+        let gw_hex = cols[2];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        // RTF_GATEWAY = 0x2
+        if dest == "00000000" && (flags & 0x2) != 0 {
+            if let Ok(raw) = u32::from_str_radix(gw_hex, 16) {
+                let ip = Ipv4Addr::from(raw.to_le_bytes());
+                if !ip.is_unspecified() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_rebind_allowed(qname_lower: &str, allow_list: &[String]) -> bool {
+    allow_list.iter().any(|suffix| {
+        qname_lower == suffix
+            || qname_lower
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn is_poisoned_ipv4(
+    ip: Ipv4Addr,
+    wan_gw: Option<Ipv4Addr>,
+    allow_private: bool,
+    strict_udp: bool,
+) -> Option<&'static str> {
+    if Some(ip) == wan_gw {
+        return Some("wan_gateway");
+    }
+    if allow_private {
+        return None;
+    }
+    let o = ip.octets();
+    if strict_udp && o[0] == 0 {
+        return Some("unspecified_sinkhole");
+    }
+    if ip.is_private() {
+        return Some("rfc1918");
+    }
+    if ip.is_loopback() {
+        return Some("loopback");
+    }
+    if ip.is_link_local() {
+        return Some("link_local");
+    }
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return Some("cgnat");
+    }
+    if ip.is_broadcast() || ip.is_multicast() {
+        return Some("special_range");
+    }
+    if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+    {
+        return Some("documentation_range");
+    }
+    None
+}
+
+fn is_poisoned_ipv6(
+    ip: Ipv6Addr,
+    wan_gw: Option<Ipv4Addr>,
+    allow_private: bool,
+    strict_udp: bool,
+) -> Option<&'static str> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_poisoned_ipv4(v4, wan_gw, allow_private, strict_udp);
+    }
+    if allow_private {
+        return None;
+    }
+    if strict_udp && ip.is_unspecified() {
+        return Some("unspecified_v6");
+    }
+    if ip.is_loopback() {
+        return Some("loopback_v6");
+    }
+    let seg0 = ip.segments()[0];
+    if (seg0 & 0xffc0) == 0xfe80 {
+        return Some("link_local_v6");
+    }
+    if (seg0 & 0xfe00) == 0xfc00 {
+        return Some("ula_v6");
+    }
+    None
+}
+
+fn check_response_poison(
+    pkt: &[u8],
+    qname_lower: &str,
+    wan_gw: Option<Ipv4Addr>,
+    allow_list: &[String],
+    strict_udp: bool,
+) -> Option<(String, &'static str)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let allow_private = is_rebind_allowed(qname_lower, allow_list);
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    if ancount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = match skip_dns_name(pkt, pos) {
+            Some(p) if p + 4 <= pkt.len() => p + 4,
+            _ => return None,
+        };
+    }
+    for _ in 0..ancount {
+        pos = skip_dns_name(pkt, pos)?;
+        if pos + 10 > pkt.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+        let rclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
+        let rdlen = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
+        let rstart = pos + 10;
+        let rend = rstart + rdlen;
+        if rend > pkt.len() {
+            return None;
+        }
+        if rclass == 1 && rtype == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                pkt[rstart],
+                pkt[rstart + 1],
+                pkt[rstart + 2],
+                pkt[rstart + 3],
+            );
+            if let Some(reason) = is_poisoned_ipv4(ip, wan_gw, allow_private, strict_udp) {
+                return Some((ip.to_string(), reason));
+            }
+        } else if rclass == 1 && rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[rstart..rend]);
+            let ip6 = Ipv6Addr::from(octets);
+            if let Some(reason) = is_poisoned_ipv6(ip6, wan_gw, allow_private, strict_udp) {
+                return Some((ip6.to_string(), reason));
+            }
+        }
+        pos = rend;
+    }
+    None
+}
+
+fn is_valid_dns_response(req: &[u8], resp: &[u8], reject_tc: bool) -> bool {
+    if req.len() < 2 || resp.len() < 12 {
+        return false;
+    }
+    if resp[0] != req[0] || resp[1] != req[1] {
+        return false;
+    }
+    let qr = (resp[2] & 0x80) != 0;
+    let tc = (resp[2] & 0x02) != 0;
+    qr && (!reject_tc || !tc)
+}
+
+fn probe_udp_hijack_canary(canary: SocketAddr) -> bool {
+    let tx_id: [u8; 2] = [0x4E, 0x53];
+    let query: [u8; 28] = [
+        tx_id[0], tx_id[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 6, b'g',
+        b'o', b'o', b'g', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
+    ];
+    let bind_addr: SocketAddr = if canary.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(600)));
+    if sock.send_to(&query, canary).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match sock.recv_from(&mut buf) {
+        Ok((n, _)) => is_valid_dns_response(&query, &buf[..n], false),
+        Err(_) => false,
+    }
+}
+
+struct CircuitEntry {
+    fails: u32,
+    dead_until: Option<Instant>,
+}
+
+struct HealthTracker {
+    entries: Mutex<HashMap<String, CircuitEntry>>,
+}
+
+impl HealthTracker {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_available(&self, key: &str, now: Instant) -> bool {
+        let lock = self.entries.lock().unwrap();
+        match lock.get(key) {
+            None => true,
+            Some(e) => match e.dead_until {
+                None => true,
+                Some(until) => now >= until,
+            },
+        }
+    }
+
+    fn record_success(&self, key: &str) {
+        let mut lock = self.entries.lock().unwrap();
+        lock.remove(key);
+    }
+
+    fn record_failure(&self, key: &str, now: Instant) {
+        let mut lock = self.entries.lock().unwrap();
+        let entry = lock.entry(key.to_string()).or_insert(CircuitEntry {
+            fails: 0,
+            dead_until: None,
+        });
+        entry.fails = entry.fails.saturating_add(1);
+        if entry.fails >= CB_FAIL_THRESHOLD {
+            entry.dead_until = Some(now + CB_COOLDOWN);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -208,18 +651,15 @@ impl DnsCache {
     ) -> Option<(Vec<u8>, bool)> {
         let entry = self.map.get(key)?;
         let elapsed = now.saturating_duration_since(entry.inserted_at).as_secs() as u32;
+        if elapsed > 86_400 {
+            return None;
+        }
         let stale = elapsed >= entry.ttl_secs;
         let rem_ttl = if stale {
             30
         } else {
             entry.ttl_secs.saturating_sub(elapsed).max(1)
         };
-
-        // Drop overly stale entries (> 24h)
-        if elapsed > 86_400 {
-            return None;
-        }
-
         let mut pkt = entry.packet.clone();
         if pkt.len() >= 12 {
             pkt[0] = req_id[0];
@@ -274,27 +714,44 @@ struct StatsState {
     total_queries: AtomicU64,
     blocked_queries: AtomicU64,
     cache_hits: AtomicU64,
+    doh_queries: AtomicU64,
+    wg_queries: AtomicU64,
+    poison_blocked: AtomicU64,
+    udp_hijacked_until: AtomicU64,
+    canary_hijacked: AtomicBool,
     last_dot_ms: AtomicU64,
     paused_until_unix: AtomicU64,
+    wan_gateway: RwLock<Option<Ipv4Addr>>,
     last_upstream: Mutex<String>,
     top_blocked: Mutex<HashMap<String, u64>>,
     recent: Mutex<VecDeque<QueryLogItem>>,
 }
 
 impl StatsState {
-    fn new() -> Self {
+    fn new(wan_gw: Option<Ipv4Addr>) -> Self {
         Self {
             started_at: Instant::now(),
             tz_offset_secs: AtomicI64::new(read_system_tz_offset_secs()),
             total_queries: AtomicU64::new(0),
             blocked_queries: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
+            doh_queries: AtomicU64::new(0),
+            wg_queries: AtomicU64::new(0),
+            poison_blocked: AtomicU64::new(0),
+            udp_hijacked_until: AtomicU64::new(0),
+            canary_hijacked: AtomicBool::new(false),
             last_dot_ms: AtomicU64::new(0),
             paused_until_unix: AtomicU64::new(0),
+            wan_gateway: RwLock::new(wan_gw),
             last_upstream: Mutex::new(String::new()),
             top_blocked: Mutex::new(HashMap::with_capacity(512)),
             recent: Mutex::new(VecDeque::with_capacity(50)),
         }
+    }
+
+    fn is_udp_hijacked(&self) -> bool {
+        self.canary_hijacked.load(Ordering::Relaxed)
+            || self.udp_hijacked_until.load(Ordering::Relaxed) > unix_now_secs()
     }
 
     fn record(&self, client: &str, domain: &str, qtype: u16, status: &str, ms: u64) {
@@ -325,54 +782,84 @@ impl StatsState {
 
 type PooledTls = StreamOwned<ClientConnection, TcpStream>;
 
-struct DotPool {
-    tls_cfg: Arc<ClientConfig>,
-    conns: Mutex<HashMap<SocketAddr, Vec<PooledTls>>>,
+struct IdleConn {
+    stream: PooledTls,
+    last_used: Instant,
 }
 
-impl DotPool {
-    #[allow(deprecated)]
-    fn new() -> Self {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("rustls default versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+struct TlsPool {
+    tls_cfg: Arc<ClientConfig>,
+    conns: Mutex<HashMap<SocketAddr, Vec<IdleConn>>>,
+}
+
+impl TlsPool {
+    fn new(tls_cfg: Arc<ClientConfig>) -> Self {
         Self {
-            tls_cfg: Arc::new(tls_cfg),
+            tls_cfg,
             conns: Mutex::new(HashMap::new()),
         }
     }
 
-    fn take(&self, up: &DotUpstream) -> Option<PooledTls> {
+    fn take(&self, addr: SocketAddr) -> Option<PooledTls> {
+        let now = Instant::now();
         let mut lock = self.conns.lock().unwrap();
-        lock.get_mut(&up.addr).and_then(|v| v.pop())
+        let vec = lock.get_mut(&addr)?;
+        while let Some(item) = vec.pop() {
+            if now.saturating_duration_since(item.last_used) < TLS_IDLE_TTL {
+                return Some(item.stream);
+            }
+            drop(item.stream);
+        }
+        None
     }
 
     fn put(&self, addr: SocketAddr, conn: PooledTls) {
         let mut lock = self.conns.lock().unwrap();
         let vec = lock.entry(addr).or_default();
         if vec.len() < 4 {
-            vec.push(conn);
+            vec.push(IdleConn {
+                stream: conn,
+                last_used: Instant::now(),
+            });
         }
     }
 
-    fn query(&self, up: &DotUpstream, dns_req: &[u8]) -> Option<Vec<u8>> {
+    fn prune_idle(&self) {
+        let now = Instant::now();
+        let mut lock = self.conns.lock().unwrap();
+        for vec in lock.values_mut() {
+            vec.retain(|c| now.saturating_duration_since(c.last_used) < TLS_IDLE_TTL);
+        }
+        lock.retain(|_, v| !v.is_empty());
+    }
+
+    fn connect(&self, addr: SocketAddr, sni_str: &str) -> Option<PooledTls> {
+        let tcp = TcpStream::connect_timeout(&addr, TLS_CONNECT_TIMEOUT).ok()?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(TLS_READ_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(TLS_WRITE_TIMEOUT));
+        let sni = ServerName::try_from(sni_str.to_string()).ok()?;
+        let client = ClientConnection::new(Arc::clone(&self.tls_cfg), sni).ok()?;
+        Some(StreamOwned::new(client, tcp))
+    }
+
+    fn query_dot(&self, up: &DotUpstream, dns_req: &[u8]) -> Option<Vec<u8>> {
         let mut frame = Vec::with_capacity(2 + dns_req.len());
         frame.extend_from_slice(&(dns_req.len() as u16).to_be_bytes());
         frame.extend_from_slice(dns_req);
 
-        // Try pooled TLS connection first, then fresh connection once
-        for attempt in 0..2 {
+        let pooled = self.take(up.addr);
+        let max_attempts = if pooled.is_some() { 2 } else { 1 };
+        let mut first_conn = pooled;
+
+        for attempt in 0..max_attempts {
             let mut stream = if attempt == 0 {
-                match self.take(up) {
+                match first_conn.take() {
                     Some(c) => c,
-                    None => self.connect(up)?,
+                    None => self.connect(up.addr, &up.sni)?,
                 }
             } else {
-                self.connect(up)?
+                self.connect(up.addr, &up.sni)?
             };
 
             if stream.write_all(&frame).is_err() || stream.flush().is_err() {
@@ -390,21 +877,157 @@ impl DotPool {
             if stream.read_exact(&mut resp).is_err() {
                 continue;
             }
+            if !is_valid_dns_response(dns_req, &resp, false) {
+                continue;
+            }
             self.put(up.addr, stream);
             return Some(resp);
         }
         None
     }
 
-    fn connect(&self, up: &DotUpstream) -> Option<PooledTls> {
-        let tcp = TcpStream::connect_timeout(&up.addr, Duration::from_millis(1200)).ok()?;
-        let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(1500)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_millis(1500)));
-        let sni = ServerName::try_from(up.sni.clone()).ok()?;
-        let client = ClientConnection::new(Arc::clone(&self.tls_cfg), sni).ok()?;
-        Some(StreamOwned::new(client, tcp))
+    fn query_doh(&self, up: &DohUpstream, dns_req: &[u8]) -> Option<Vec<u8>> {
+        let header = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            up.path,
+            up.sni,
+            dns_req.len()
+        );
+
+        let pooled = self.take(up.addr);
+        let max_attempts = if pooled.is_some() { 2 } else { 1 };
+        let mut first_conn = pooled;
+
+        for attempt in 0..max_attempts {
+            let mut stream = if attempt == 0 {
+                match first_conn.take() {
+                    Some(c) => c,
+                    None => self.connect(up.addr, &up.sni)?,
+                }
+            } else {
+                self.connect(up.addr, &up.sni)?
+            };
+
+            if stream.write_all(header.as_bytes()).is_err()
+                || stream.write_all(dns_req).is_err()
+                || stream.flush().is_err()
+            {
+                continue;
+            }
+            let Some((resp, keep_alive)) = read_http_dns_response(&mut stream) else {
+                continue;
+            };
+            if !is_valid_dns_response(dns_req, &resp, false) {
+                continue;
+            }
+            if keep_alive {
+                self.put(up.addr, stream);
+            }
+            return Some(resp);
+        }
+        None
     }
+}
+
+fn read_http_dns_response<R: Read>(r: &mut R) -> Option<(Vec<u8>, bool)> {
+    let mut reader = BufReader::new(r);
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line).ok()?;
+    if n == 0 || !status_line.contains(" 200") {
+        return None;
+    }
+
+    let mut content_len: Option<usize> = None;
+    let mut chunked = false;
+    let mut keep_alive = true;
+    let mut header_count = 0usize;
+
+    loop {
+        header_count += 1;
+        if header_count > 64 {
+            return None;
+        }
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "content-length" => {
+                    content_len = val.parse().ok();
+                }
+                "transfer-encoding" => {
+                    if val.to_ascii_lowercase().contains("chunked") {
+                        chunked = true;
+                    }
+                }
+                "connection" if val.eq_ignore_ascii_case("close") => {
+                    keep_alive = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let body = if chunked {
+        let mut out = Vec::with_capacity(512);
+        loop {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(size_hex, 16).ok()?;
+            if chunk_size == 0 {
+                // Consume trailing CRLF after final chunk
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            if out.len().saturating_add(chunk_size) > 4096 {
+                return None;
+            }
+            let start = out.len();
+            out.resize(start + chunk_size, 0);
+            reader.read_exact(&mut out[start..]).ok()?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).ok()?;
+        }
+        out
+    } else {
+        let len = content_len?;
+        if !(12..=4096).contains(&len) {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).ok()?;
+        buf
+    };
+
+    if !(12..=4096).contains(&body.len()) {
+        return None;
+    }
+    Some((body, keep_alive))
+}
+
+#[allow(deprecated)]
+fn build_tls_config() -> Arc<ClientConfig> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Arc::new(cfg)
 }
 
 struct SharedState {
@@ -412,17 +1035,24 @@ struct SharedState {
     db: RwLock<Option<Arc<MmapFilterDb>>>,
     cache: Mutex<DnsCache>,
     stats: StatsState,
-    dot: DotPool,
+    dot: TlsPool,
+    doh: TlsPool,
+    health: HealthTracker,
 }
-
-const MAX_TCP_CLIENTS: usize = 32;
-static ACTIVE_TCP_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 struct TcpClientGuard;
 
 impl Drop for TcpClientGuard {
     fn drop(&mut self) {
         ACTIVE_TCP_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct StaleRefreshGuard;
+
+impl Drop for StaleRefreshGuard {
+    fn drop(&mut self) {
+        ACTIVE_STALE_REFRESHES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -482,10 +1112,7 @@ fn parse_question(pkt: &[u8]) -> Option<ParsedQuestion> {
             pos += 1;
             break;
         }
-        if (len & 0xC0) == 0xC0 {
-            return None;
-        }
-        if len > 63 {
+        if (len & 0xC0) == 0xC0 || len > 63 {
             return None;
         }
         pos += 1;
@@ -641,7 +1268,7 @@ fn build_ip_reply(
 
     if let Some(ip) = rdata {
         resp[6..8].copy_from_slice(&1u16.to_be_bytes());
-        resp.extend_from_slice(&0xC00Cu16.to_be_bytes()); // Name pointer to offset 12
+        resp.extend_from_slice(&0xC00Cu16.to_be_bytes());
         resp.extend_from_slice(&q.qtype.to_be_bytes());
         resp.extend_from_slice(&q.qclass.to_be_bytes());
         resp.extend_from_slice(&ttl.to_be_bytes());
@@ -678,23 +1305,170 @@ fn forward_udp(addr: SocketAddr, req: &[u8], timeout_ms: u64) -> Option<Vec<u8>>
     sock.send_to(req, addr).ok()?;
     let mut buf = [0u8; 4096];
     let (n, _) = sock.recv_from(&mut buf).ok()?;
-    (n >= 12).then(|| buf[..n].to_vec())
+    if n >= 12 && is_valid_dns_response(req, &buf[..n], true) {
+        Some(buf[..n].to_vec())
+    } else {
+        None
+    }
 }
 
-fn resolve_upstream(state: &SharedState, req: &[u8]) -> Option<(Vec<u8>, &'static str)> {
+fn check_and_record_poison(
+    state: &SharedState,
+    resp: &[u8],
+    qname_lower: &str,
+    upstream_label: &str,
+    strict_udp: bool,
+) -> bool {
+    if !state.cfg.anti_poison {
+        return false;
+    }
+    let wan_gw = *state.stats.wan_gateway.read().unwrap();
+    if let Some((ip_str, reason)) = check_response_poison(
+        resp,
+        qname_lower,
+        wan_gw,
+        &state.cfg.rebind_allow,
+        strict_udp,
+    ) {
+        state.stats.poison_blocked.fetch_add(1, Ordering::Relaxed);
+        if strict_udp {
+            state
+                .stats
+                .udp_hijacked_until
+                .store(unix_now_secs() + HIJACK_LOCK_SECS, Ordering::Relaxed);
+        }
+        syslog_alert_ratelimited(
+            libc::LOG_WARNING,
+            &format!(
+                "POISON BLOCKED [{upstream_label}] {qname_lower} -> {ip_str} ({reason}); forcing encrypted bypass"
+            ),
+        );
+        return true;
+    }
+    false
+}
+
+fn try_encrypted_tiers(
+    state: &SharedState,
+    req: &[u8],
+    qname_lower: &str,
+    ignore_cb: bool,
+) -> Option<(Vec<u8>, &'static str)> {
+    // Tier 1: DoT (:853)
     for up in &state.cfg.dot_upstreams {
-        if let Some(resp) = state.dot.query(up, req) {
-            *state.stats.last_upstream.lock().unwrap() = format!("DoT {}", up.addr.ip());
-            return Some((resp, "DOT"));
+        let key = format!("dot:{}", up.addr);
+        if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            continue;
+        }
+        let label = format!("DoT {}", up.addr.ip());
+        match state.dot.query_dot(up, req) {
+            Some(resp) => {
+                if check_and_record_poison(state, &resp, qname_lower, &label, false) {
+                    continue;
+                }
+                state.health.record_success(&key);
+                *state.stats.last_upstream.lock().unwrap() = label;
+                return Some((resp, "DOT"));
+            }
+            None => state.health.record_failure(&key, Instant::now()),
         }
     }
-    for &udp_addr in &state.cfg.udp_fallbacks {
-        if let Some(resp) = forward_udp(udp_addr, req, 1000) {
-            *state.stats.last_upstream.lock().unwrap() = format!("UDP {}", udp_addr.ip());
-            return Some((resp, "UDP"));
+
+    // Tier 2: DoH (:443, RFC 8484 over IP-literal TLS)
+    for up in &state.cfg.doh_upstreams {
+        let key = format!("doh:{}", up.addr);
+        if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            continue;
+        }
+        let label = format!("DoH {}", up.addr.ip());
+        match state.doh.query_doh(up, req) {
+            Some(resp) => {
+                if check_and_record_poison(state, &resp, qname_lower, &label, false) {
+                    continue;
+                }
+                state.health.record_success(&key);
+                state.stats.doh_queries.fetch_add(1, Ordering::Relaxed);
+                *state.stats.last_upstream.lock().unwrap() = label;
+                return Some((resp, "DOH"));
+            }
+            None => state.health.record_failure(&key, Instant::now()),
         }
     }
+
+    // Tier 3: WireGuard Escape Hatch (wg0)
+    for up in &state.cfg.wg_upstreams {
+        let (key, addr, res) = match up {
+            WgUpstream::Dot(d) => (
+                format!("wg:dot:{}", d.addr),
+                d.addr,
+                state.dot.query_dot(d, req),
+            ),
+            WgUpstream::Doh(h) => (
+                format!("wg:doh:{}", h.addr),
+                h.addr,
+                state.doh.query_doh(h, req),
+            ),
+            WgUpstream::Udp(u) => (format!("wg:udp:{u}"), *u, forward_udp(*u, req, 1000)),
+        };
+        if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            continue;
+        }
+        let label = format!("WG {}", addr.ip());
+        match res {
+            Some(resp) => {
+                if check_and_record_poison(state, &resp, qname_lower, &label, false) {
+                    continue;
+                }
+                state.health.record_success(&key);
+                state.stats.wg_queries.fetch_add(1, Ordering::Relaxed);
+                *state.stats.last_upstream.lock().unwrap() = label;
+                return Some((resp, "WG"));
+            }
+            None => state.health.record_failure(&key, Instant::now()),
+        }
+    }
+
     None
+}
+
+fn resolve_upstream(
+    state: &SharedState,
+    req: &[u8],
+    qname_lower: &str,
+) -> Option<(Vec<u8>, &'static str)> {
+    if let Some(res) = try_encrypted_tiers(state, req, qname_lower, false) {
+        return Some(res);
+    }
+
+    // Tier 4: WAN UDP fallback (ONLY if hijack canary / poison lock is inactive)
+    let mut poisoned = false;
+    if !state.stats.is_udp_hijacked() {
+        for &udp_addr in &state.cfg.udp_fallbacks {
+            let key = format!("udp:{udp_addr}");
+            if !state.health.is_available(&key, Instant::now()) {
+                continue;
+            }
+            let label = format!("UDP {}", udp_addr.ip());
+            match forward_udp(udp_addr, req, 800) {
+                Some(resp) => {
+                    if check_and_record_poison(state, &resp, qname_lower, &label, true) {
+                        poisoned = true;
+                        break;
+                    }
+                    state.health.record_success(&key);
+                    *state.stats.last_upstream.lock().unwrap() = label;
+                    return Some((resp, "UDP"));
+                }
+                None => state.health.record_failure(&key, Instant::now()),
+            }
+        }
+    }
+
+    // Forced bypass sweep ignoring circuit-breaker cooldowns (recovers from transient outages or UDP poisoning)
+    if poisoned || state.stats.is_udp_hijacked() {
+        return try_encrypted_tiers(state, req, qname_lower, true);
+    }
+    try_encrypted_tiers(state, req, qname_lower, true)
 }
 
 fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> Vec<u8> {
@@ -772,25 +1546,33 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
             .stats
             .record(client_ip, &q.qname_lower, q.qtype, "CACHE", 0);
         if is_stale {
-            let st = Arc::clone(state);
-            let req_copy = req.to_vec();
-            thread::spawn(move || {
-                if let Some((fresh, _)) = resolve_upstream(&st, &req_copy) {
-                    let ttl = extract_min_ttl(&fresh, st.cfg.cache_min_ttl, st.cfg.cache_max_ttl);
-                    st.cache
-                        .lock()
-                        .unwrap()
-                        .insert(cache_key, fresh, ttl, Instant::now());
-                }
-            });
+            let prev = ACTIVE_STALE_REFRESHES.fetch_add(1, Ordering::Relaxed);
+            if prev < MAX_STALE_REFRESHES {
+                let st = Arc::clone(state);
+                let req_copy = req.to_vec();
+                let qname_copy = q.qname_lower.clone();
+                thread::spawn(move || {
+                    let _guard = StaleRefreshGuard;
+                    if let Some((fresh, _)) = resolve_upstream(&st, &req_copy, &qname_copy) {
+                        let ttl =
+                            extract_min_ttl(&fresh, st.cfg.cache_min_ttl, st.cfg.cache_max_ttl);
+                        st.cache
+                            .lock()
+                            .unwrap()
+                            .insert(cache_key, fresh, ttl, Instant::now());
+                    }
+                });
+            } else {
+                ACTIVE_STALE_REFRESHES.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         return resp;
     }
 
-    match resolve_upstream(state, req) {
+    match resolve_upstream(state, req, &q.qname_lower) {
         Some((mut resp, via)) => {
             let ms = start.elapsed().as_millis() as u64;
-            if via == "DOT" {
+            if via == "DOT" || via == "DOH" || via == "WG" {
                 state.stats.last_dot_ms.store(ms, Ordering::Relaxed);
             }
             if resp.len() >= 12 {
@@ -1035,7 +1817,7 @@ fn serve_tcp_dns(listener: TcpListener, state: Arc<SharedState>) {
     let _ = listener.set_nonblocking(true);
     let lfd = listener.as_raw_fd();
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        if !poll_readable(lfd, 1000) {
+        if !poll_readable(lfd, 500) {
             continue;
         }
         loop {
@@ -1082,6 +1864,54 @@ fn serve_tcp_dns(listener: TcpListener, state: Arc<SharedState>) {
     }
 }
 
+fn sleep_interruptible(secs: u32) -> bool {
+    for _ in 0..secs {
+        if SHUTDOWN.load(Ordering::Relaxed) {
+            return false;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    true
+}
+
+fn run_canary_loop(state: Arc<SharedState>) {
+    let Some(canary) = state.cfg.canary_ip else {
+        return;
+    };
+    if !sleep_interruptible(3) {
+        return;
+    }
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        let hijacked = probe_udp_hijack_canary(canary);
+        let prev = state
+            .stats
+            .canary_hijacked
+            .swap(hijacked, Ordering::Relaxed);
+        if hijacked {
+            state
+                .stats
+                .udp_hijacked_until
+                .store(unix_now_secs() + HIJACK_LOCK_SECS, Ordering::Relaxed);
+            if !prev {
+                syslog_msg(
+                    libc::LOG_WARNING,
+                    &format!(
+                        "HIJACK CANARY TRIGGERED: {canary} replied to unroutable IP! Locking out WAN UDP :53"
+                    ),
+                );
+            }
+        } else if prev {
+            syslog_msg(
+                libc::LOG_NOTICE,
+                "HIJACK CANARY CLEARED: WAN transparent UDP :53 intercept no longer detected",
+            );
+        }
+        if !sleep_interruptible(CANARY_INTERVAL_SECS) {
+            return;
+        }
+    }
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1101,6 +1931,17 @@ fn build_stats_json(state: &SharedState) -> String {
     let total = state.stats.total_queries.load(Ordering::Relaxed);
     let blocked = state.stats.blocked_queries.load(Ordering::Relaxed);
     let hits = state.stats.cache_hits.load(Ordering::Relaxed);
+    let doh = state.stats.doh_queries.load(Ordering::Relaxed);
+    let wg = state.stats.wg_queries.load(Ordering::Relaxed);
+    let poison = state.stats.poison_blocked.load(Ordering::Relaxed);
+    let hijack = state.stats.is_udp_hijacked();
+    let wan_gw = state
+        .stats
+        .wan_gateway
+        .read()
+        .unwrap()
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
     let dot_ms = state.stats.last_dot_ms.load(Ordering::Relaxed);
     let paused_until = state.stats.paused_until_unix.load(Ordering::Relaxed);
     let paused_secs = paused_until.saturating_sub(unix_now_secs());
@@ -1149,7 +1990,8 @@ fn build_stats_json(state: &SharedState) -> String {
     };
 
     format!(
-        "{{\"uptime_secs\":{uptime},\"total_queries\":{total},\"blocked_queries\":{blocked},\"cache_hits\":{hits},\"last_dot_ms\":{dot_ms},\"paused_secs\":{paused_secs},\"last_upstream\":\"{}\",\"compiled_ts\":{compiled_ts},\"allow_count\":{allow_cnt},\"block_count\":{block_cnt},\"sha256_prefix\":\"{}\",\"top_blocked\":[{top_json}],\"recent\":[{rec_json}]}}",
+        "{{\"uptime_secs\":{uptime},\"total_queries\":{total},\"blocked_queries\":{blocked},\"cache_hits\":{hits},\"doh_queries\":{doh},\"wg_queries\":{wg},\"poison_blocked\":{poison},\"hijack_detected\":{hijack},\"wan_gateway\":\"{}\",\"last_dot_ms\":{dot_ms},\"paused_secs\":{paused_secs},\"last_upstream\":\"{}\",\"compiled_ts\":{compiled_ts},\"allow_count\":{allow_cnt},\"block_count\":{block_cnt},\"sha256_prefix\":\"{}\",\"top_blocked\":[{top_json}],\"recent\":[{rec_json}]}}",
+        json_escape(&wan_gw),
         json_escape(&last_up),
         json_escape(&sha_prefix)
     )
@@ -1174,7 +2016,7 @@ fn serve_http(listener: TcpListener, state: Arc<SharedState>) {
     let _ = listener.set_nonblocking(true);
     let lfd = listener.as_raw_fd();
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        if !poll_readable(lfd, 1000) {
+        if !poll_readable(lfd, 500) {
             continue;
         }
         loop {
@@ -1256,18 +2098,24 @@ fn load_db_into(state: &SharedState) {
         Ok(db) => {
             let meta = db.meta();
             *state.db.write().unwrap() = Some(Arc::new(db));
-            eprintln!(
-                "nr3053-dnsd: loaded {} ({} block, {} allow, sha256={}...)",
-                state.cfg.filter_bin.display(),
-                meta.block_count,
-                meta.allow_count,
-                meta.sha256_prefix
+            syslog_msg(
+                libc::LOG_INFO,
+                &format!(
+                    "loaded {} ({} block, {} allow, sha256={}...)",
+                    state.cfg.filter_bin.display(),
+                    meta.block_count,
+                    meta.allow_count,
+                    meta.sha256_prefix
+                ),
             );
         }
         Err(e) => {
-            eprintln!(
-                "nr3053-dnsd: filter.bin {} unavailable ({e}), running pass-through DoT",
-                state.cfg.filter_bin.display()
+            syslog_msg(
+                libc::LOG_WARNING,
+                &format!(
+                    "filter.bin {} unavailable ({e}), running pass-through",
+                    state.cfg.filter_bin.display()
+                ),
             );
         }
     }
@@ -1320,21 +2168,24 @@ fn main() {
     }
 
     install_signals();
+    init_syslog();
     let cfg = load_config(&cfg_path);
+    let tls_cfg = build_tls_config();
+    let wan_gw = detect_wan_gateway();
     let state = Arc::new(SharedState {
         cache: Mutex::new(DnsCache::new(cfg.cache_capacity)),
+        stats: StatsState::new(wan_gw),
+        dot: TlsPool::new(Arc::clone(&tls_cfg)),
+        doh: TlsPool::new(tls_cfg),
+        health: HealthTracker::new(),
         cfg,
         db: RwLock::new(None),
-        stats: StatsState::new(),
-        dot: DotPool::new(),
     });
     load_db_into(&state);
 
-    let mut handles = Vec::new();
-
     match create_udp_v4_pktinfo(&state.cfg.listen_dns_v4) {
         Ok(fd) => {
-            for idx in 0..4 {
+            for idx in 0..8 {
                 let wfd = if idx == 0 {
                     fd
                 } else {
@@ -1342,23 +2193,23 @@ fn main() {
                 };
                 if wfd >= 0 {
                     let st = Arc::clone(&state);
-                    handles.push(thread::spawn(move || {
+                    thread::spawn(move || {
                         serve_udp_v4(wfd, st);
                         unsafe {
                             libc::close(wfd);
                         }
-                    }));
+                    });
                 }
             }
         }
         Err(e) => {
-            eprintln!("nr3053-dnsd: fatal IPv4 UDP bind: {e}");
+            syslog_msg(libc::LOG_ERR, &format!("fatal IPv4 UDP bind: {e}"));
             std::process::exit(1);
         }
     }
 
     if let Ok(fd6) = create_udp_v6_pktinfo(&state.cfg.listen_dns_v6) {
-        for idx in 0..2 {
+        for idx in 0..4 {
             let wfd = if idx == 0 {
                 fd6
             } else {
@@ -1366,44 +2217,96 @@ fn main() {
             };
             if wfd >= 0 {
                 let st = Arc::clone(&state);
-                handles.push(thread::spawn(move || {
+                thread::spawn(move || {
                     serve_udp_v6(wfd, st);
                     unsafe {
                         libc::close(wfd);
                     }
-                }));
+                });
             }
         }
     }
 
     if let Ok(tcp4) = TcpListener::bind(&state.cfg.listen_dns_v4) {
         let st = Arc::clone(&state);
-        handles.push(thread::spawn(move || serve_tcp_dns(tcp4, st)));
+        thread::spawn(move || serve_tcp_dns(tcp4, st));
     }
     if let Ok(tcp6) = TcpListener::bind(&state.cfg.listen_dns_v6) {
         let st = Arc::clone(&state);
-        handles.push(thread::spawn(move || serve_tcp_dns(tcp6, st)));
+        thread::spawn(move || serve_tcp_dns(tcp6, st));
     }
     if let Ok(http_l) = TcpListener::bind(&state.cfg.listen_http) {
         let st = Arc::clone(&state);
-        handles.push(thread::spawn(move || serve_http(http_l, st)));
+        thread::spawn(move || serve_http(http_l, st));
     }
 
+    {
+        let st = Arc::clone(&state);
+        thread::spawn(move || run_canary_loop(st));
+    }
+
+    let mut last_prune = Instant::now();
+    let mut last_gw_refresh = Instant::now();
     while !SHUTDOWN.load(Ordering::Relaxed) {
         if RELOAD_FILTER.swap(false, Ordering::Relaxed) {
             load_db_into(&state);
         }
-        thread::sleep(Duration::from_millis(500));
+        let now = Instant::now();
+        if now.saturating_duration_since(last_prune) >= Duration::from_secs(5) {
+            state.dot.prune_idle();
+            state.doh.prune_idle();
+            last_prune = now;
+        }
+        if now.saturating_duration_since(last_gw_refresh) >= Duration::from_secs(60) {
+            let gw = detect_wan_gateway();
+            *state.stats.wan_gateway.write().unwrap() = gw;
+            last_gw_refresh = now;
+        }
+        thread::sleep(Duration::from_millis(250));
     }
 
-    for h in handles {
-        let _ = h.join();
-    }
+    // Brief grace window so procd receives clean exit before SIGKILL timeout
+    thread::sleep(Duration::from_millis(150));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn make_a_reply(domain: &str, ip: [u8; 4]) -> Vec<u8> {
+        let mut pkt = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in domain.split('.') {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]); // PTR, A, IN
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&ip);
+        pkt
+    }
+
+    fn make_aaaa_reply(domain: &str, ip: [u8; 16]) -> Vec<u8> {
+        let mut pkt = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in domain.split('.') {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&[0x00, 0x1C, 0x00, 0x01]); // QTYPE=AAAA, QCLASS=IN
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01]); // PTR, AAAA, IN
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&16u16.to_be_bytes());
+        pkt.extend_from_slice(&ip);
+        pkt
+    }
 
     #[test]
     fn dns_question_parser_and_block_reply() {
@@ -1418,7 +2321,7 @@ mod tests {
 
         let reply = build_ip_reply(&req, &q, 300, Some([0, 0, 0, 0]), Some([0; 16]));
         assert_eq!(&reply[0..2], &[0x12, 0x34]);
-        assert_eq!(reply[6..8], [0x00, 0x01]); // ANCOUNT=1
+        assert_eq!(reply[6..8], [0x00, 0x01]);
         assert_eq!(&reply[reply.len() - 4..], &[0, 0, 0, 0]);
     }
 
@@ -1431,5 +2334,101 @@ mod tests {
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.a.c.a.0.2.6.d.c.c.d.d.f.ip6.arpa"
         ));
         assert!(!is_local_domain("google.com"));
+    }
+
+    #[test]
+    fn poison_guard_blocks_wan_gw_and_rfc1918_and_allows_msftncsi() {
+        let gw = Some(Ipv4Addr::new(192, 168, 1, 1));
+        let allow = vec!["msftncsi.com".to_string()];
+
+        let spoof_gw = make_a_reply("google.com", [192, 168, 1, 1]);
+        assert_eq!(
+            check_response_poison(&spoof_gw, "google.com", gw, &allow, true),
+            Some(("192.168.1.1".to_string(), "wan_gateway"))
+        );
+
+        let spoof_rfc1918 = make_a_reply("google.com", [10, 0, 0, 1]);
+        assert_eq!(
+            check_response_poison(&spoof_rfc1918, "google.com", gw, &allow, true),
+            Some(("10.0.0.1".to_string(), "rfc1918"))
+        );
+
+        let spoof_zero = make_a_reply("google.com", [0, 0, 0, 0]);
+        assert!(check_response_poison(&spoof_zero, "google.com", gw, &allow, true).is_some());
+        assert!(check_response_poison(&spoof_zero, "google.com", gw, &allow, false).is_none());
+
+        let clean = make_a_reply("google.com", [142, 250, 198, 46]);
+        assert!(check_response_poison(&clean, "google.com", gw, &allow, true).is_none());
+
+        let ncsi_v6 = make_aaaa_reply(
+            "dns.msftncsi.com",
+            "fd3e:4f5a:5b81::1".parse::<Ipv6Addr>().unwrap().octets(),
+        );
+        assert!(check_response_poison(&ncsi_v6, "dns.msftncsi.com", gw, &allow, true).is_none());
+
+        // Even allow-listed domains must NEVER resolve to WAN gateway
+        let ncsi_gw = make_a_reply("dns.msftncsi.com", [192, 168, 1, 1]);
+        assert_eq!(
+            check_response_poison(&ncsi_gw, "dns.msftncsi.com", gw, &allow, true),
+            Some(("192.168.1.1".to_string(), "wan_gateway"))
+        );
+    }
+
+    #[test]
+    fn http_doh_response_parser_content_length_and_chunked() {
+        let dns = make_a_reply("cloudflare.com", [104, 16, 132, 229]);
+
+        let mut raw_cl = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+            dns.len()
+        )
+        .into_bytes();
+        raw_cl.extend_from_slice(&dns);
+        let (parsed, keep_alive) = read_http_dns_response(&mut Cursor::new(raw_cl)).unwrap();
+        assert_eq!(parsed, dns);
+        assert!(keep_alive);
+
+        let mut raw_chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+            dns.len()
+        )
+        .into_bytes();
+        raw_chunked.extend_from_slice(&dns);
+        raw_chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (parsed2, keep_alive2) = read_http_dns_response(&mut Cursor::new(raw_chunked)).unwrap();
+        assert_eq!(parsed2, dns);
+        assert!(!keep_alive2);
+    }
+
+    #[test]
+    fn circuit_breaker_trips_and_recovers() {
+        let h = HealthTracker::new();
+        let t0 = Instant::now();
+        assert!(h.is_available("dot:1.1.1.1:853", t0));
+        h.record_failure("dot:1.1.1.1:853", t0);
+        assert!(h.is_available("dot:1.1.1.1:853", t0));
+        h.record_failure("dot:1.1.1.1:853", t0);
+        assert!(!h.is_available("dot:1.1.1.1:853", t0 + Duration::from_secs(5)));
+        assert!(h.is_available("dot:1.1.1.1:853", t0 + CB_COOLDOWN + Duration::from_secs(1)));
+        h.record_success("dot:1.1.1.1:853");
+        assert!(h.is_available("dot:1.1.1.1:853", t0));
+    }
+
+    #[test]
+    fn config_parser_handles_doh_wg_and_anti_poison() {
+        let txt = "\
+doh_upstreams=1.1.1.1:443@cloudflare-dns.com/dns-query,8.8.8.8:443@dns.google
+wg_upstreams=dot://8.8.4.4:853@dns.google,doh://8.8.4.4:443@dns.google/dns-query,udp://8.8.4.4:53
+anti_poison=1
+canary_ip=198.51.100.9:53
+rebind_allow=msftncsi.com,example.local
+";
+        let cfg = parse_config_str(txt);
+        assert_eq!(cfg.doh_upstreams.len(), 2);
+        assert_eq!(cfg.doh_upstreams[1].path, "/dns-query");
+        assert_eq!(cfg.wg_upstreams.len(), 3);
+        assert!(cfg.anti_poison);
+        assert_eq!(cfg.canary_ip, Some("198.51.100.9:53".parse().unwrap()));
+        assert_eq!(cfg.rebind_allow, vec!["msftncsi.com", "example.local"]);
     }
 }
