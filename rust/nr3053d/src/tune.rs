@@ -112,24 +112,59 @@ pub fn apply_leds(stealth: bool) {
         return;
     }
 
-    let green = "/sys/class/leds/green:status";
-    if Path::new(green).is_dir() {
-        write_if_exists(&format!("{green}/trigger"), "netdev\n");
-        write_if_exists(&format!("{green}/device_name"), "eth0\n");
-        write_if_exists(&format!("{green}/link"), "0\n");
-        write_if_exists(&format!("{green}/tx"), "0\n");
-        write_if_exists(&format!("{green}/rx"), "1\n");
-        write_if_exists(&format!("{green}/interval"), "50\n");
-    }
+    let uci_leds = uci::get_leds();
+    let role = uci::get_role();
+    let fallback_dev = if role != "ap" && Path::new("/sys/class/net/wan").exists() {
+        "wan"
+    } else {
+        "eth0"
+    };
 
-    let red = "/sys/class/leds/red:status";
-    if Path::new(red).is_dir() {
-        write_if_exists(&format!("{red}/trigger"), "netdev\n");
-        write_if_exists(&format!("{red}/device_name"), "eth0\n");
-        write_if_exists(&format!("{red}/link"), "0\n");
-        write_if_exists(&format!("{red}/tx"), "1\n");
-        write_if_exists(&format!("{red}/rx"), "0\n");
-        write_if_exists(&format!("{red}/interval"), "50\n");
+    for (led_name, def_rx, def_tx) in [("green:status", true, false), ("red:status", false, true)] {
+        let base = format!("/sys/class/leds/{led_name}");
+        if !Path::new(&base).is_dir() {
+            continue;
+        }
+        if let Some(rule) = uci_leds.iter().find(|r| r.sysfs == led_name) {
+            if rule.trigger == "netdev" {
+                let dev = if rule.dev.is_empty() {
+                    fallback_dev
+                } else {
+                    rule.dev.as_str()
+                };
+                write_if_exists(&format!("{base}/trigger"), "netdev\n");
+                write_if_exists(&format!("{base}/device_name"), &format!("{dev}\n"));
+                write_if_exists(
+                    &format!("{base}/link"),
+                    if rule.link { "1\n" } else { "0\n" },
+                );
+                write_if_exists(&format!("{base}/tx"), if rule.tx { "1\n" } else { "0\n" });
+                write_if_exists(&format!("{base}/rx"), if rule.rx { "1\n" } else { "0\n" });
+                write_if_exists(&format!("{base}/interval"), "50\n");
+            } else if !rule.trigger.is_empty() {
+                write_if_exists(&format!("{base}/trigger"), &format!("{}\n", rule.trigger));
+                if rule.trigger == "none" {
+                    write_if_exists(
+                        &format!("{base}/brightness"),
+                        if rule.default_on { "1\n" } else { "0\n" },
+                    );
+                }
+            } else {
+                write_if_exists(&format!("{base}/trigger"), "netdev\n");
+                write_if_exists(&format!("{base}/device_name"), &format!("{fallback_dev}\n"));
+                write_if_exists(&format!("{base}/link"), "0\n");
+                write_if_exists(&format!("{base}/tx"), if def_tx { "1\n" } else { "0\n" });
+                write_if_exists(&format!("{base}/rx"), if def_rx { "1\n" } else { "0\n" });
+                write_if_exists(&format!("{base}/interval"), "50\n");
+            }
+        } else {
+            write_if_exists(&format!("{base}/trigger"), "netdev\n");
+            write_if_exists(&format!("{base}/device_name"), &format!("{fallback_dev}\n"));
+            write_if_exists(&format!("{base}/link"), "0\n");
+            write_if_exists(&format!("{base}/tx"), if def_tx { "1\n" } else { "0\n" });
+            write_if_exists(&format!("{base}/rx"), if def_rx { "1\n" } else { "0\n" });
+            write_if_exists(&format!("{base}/interval"), "50\n");
+        }
     }
 }
 
@@ -497,11 +532,32 @@ pub fn set_role(role: &str) -> Result<(), &'static str> {
     let _ = uci::set("system.@system[0].nr3053_role", role);
     let _ = uci::commit("system");
     sync_turboacc_uci(role);
-    if Path::new(DNSD_INIT).exists() {
-        if role == "ap" {
-            let _ = Command::new(DNSD_INIT).arg("stop").status();
-            let _ = Command::new(DNSD_INIT).arg("disable").status();
-        } else if uci::get("dhcp.@dnsmasq[0].port").as_deref() == Some("5353") {
+    if role == "ap" {
+        for svc in [
+            DNSD_INIT,
+            "/etc/init.d/firewall",
+            "/etc/init.d/dnsmasq",
+            "/etc/init.d/odhcpd",
+        ] {
+            if Path::new(svc).exists() {
+                let _ = Command::new(svc).arg("stop").status();
+                let _ = Command::new(svc).arg("disable").status();
+            }
+        }
+    } else {
+        for svc in [
+            "/etc/init.d/firewall",
+            "/etc/init.d/dnsmasq",
+            "/etc/init.d/odhcpd",
+        ] {
+            if Path::new(svc).exists() {
+                let _ = Command::new(svc).arg("enable").status();
+                let _ = Command::new(svc).arg("start").status();
+            }
+        }
+        if Path::new(DNSD_INIT).exists()
+            && uci::get("dhcp.@dnsmasq[0].port").as_deref() == Some("5353")
+        {
             let _ = Command::new(DNSD_INIT).arg("enable").status();
             let _ = Command::new(DNSD_INIT).arg("start").status();
         }

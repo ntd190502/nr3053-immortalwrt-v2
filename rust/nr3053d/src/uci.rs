@@ -139,6 +139,102 @@ pub fn get_gpio14_mode() -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedRule {
+    pub sysfs: String,
+    pub trigger: String,
+    pub dev: String,
+    pub link: bool,
+    pub tx: bool,
+    pub rx: bool,
+    pub default_on: bool,
+}
+
+/// Pure-Rust parser for `config led` sections in `/etc/config/system`.
+pub fn parse_uci_leds(content: &str) -> Vec<LedRule> {
+    let mut rules = Vec::new();
+    let mut cur: Option<LedRule> = None;
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("config ") {
+            if let Some(r) = cur.take() {
+                if !r.sysfs.is_empty() {
+                    rules.push(r);
+                }
+            }
+            let stype = rest.split_whitespace().next().unwrap_or("");
+            if stype == "led" {
+                cur = Some(LedRule {
+                    sysfs: String::new(),
+                    trigger: String::new(),
+                    dev: String::new(),
+                    link: false,
+                    tx: false,
+                    rx: false,
+                    default_on: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(ref mut r) = cur {
+            if let Some(rest) = line.strip_prefix("option ") {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let k = parts.next().unwrap_or("").trim();
+                let v = parts.next().map(unquote).unwrap_or("");
+                match k {
+                    "sysfs" => r.sysfs = v.to_string(),
+                    "trigger" => r.trigger = v.to_string(),
+                    "dev" | "device" => r.dev = v.to_string(),
+                    "default" => r.default_on = v == "1",
+                    "mode" => {
+                        for tok in v.split_whitespace() {
+                            match tok {
+                                "link" => r.link = true,
+                                "tx" => r.tx = true,
+                                "rx" => r.rx = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(rest) = line.strip_prefix("list ") {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let k = parts.next().unwrap_or("").trim();
+                let v = parts.next().map(unquote).unwrap_or("");
+                if k == "mode" {
+                    for tok in v.split_whitespace() {
+                        match tok {
+                            "link" => r.link = true,
+                            "tx" => r.tx = true,
+                            "rx" => r.rx = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(r) = cur.take() {
+        if !r.sysfs.is_empty() {
+            rules.push(r);
+        }
+    }
+    rules
+}
+
+pub fn get_leds() -> Vec<LedRule> {
+    fs::read_to_string("/etc/config/system")
+        .map(|s| parse_uci_leds(&s))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +268,41 @@ config global 'global'
             Some("0")
         );
         assert_eq!(parse_uci_value(cfg, "missing", Some("hqos")), None);
+    }
+
+    #[test]
+    fn uci_parser_reads_led_sections() {
+        let cfg = "\
+config system
+\toption hostname 'NR3053'
+
+config led
+\toption name 'WAN_DOWN'
+\toption sysfs 'green:status'
+\toption trigger 'netdev'
+\toption dev 'wan'
+\toption mode 'rx'
+
+config led 'wan_up'
+\toption name 'WAN_UP'
+\toption sysfs 'red:status'
+\toption trigger 'netdev'
+\toption device 'wan'
+\toption mode 'link tx rx'
+";
+        let leds = parse_uci_leds(cfg);
+        assert_eq!(leds.len(), 2);
+        assert_eq!(leds[0].sysfs, "green:status");
+        assert_eq!(leds[0].trigger, "netdev");
+        assert_eq!(leds[0].dev, "wan");
+        assert!(leds[0].rx);
+        assert!(!leds[0].tx);
+        assert!(!leds[0].link);
+
+        assert_eq!(leds[1].sysfs, "red:status");
+        assert_eq!(leds[1].dev, "wan");
+        assert!(leds[1].link);
+        assert!(leds[1].tx);
+        assert!(leds[1].rx);
     }
 }

@@ -626,18 +626,21 @@ struct CacheEntry {
     packet: Vec<u8>,
     inserted_at: Instant,
     ttl_secs: u32,
+    seq: u64,
 }
 
 struct DnsCache {
     capacity: usize,
+    next_seq: u64,
     map: HashMap<(String, u16, u16), CacheEntry>,
-    order: VecDeque<(String, u16, u16)>,
+    order: VecDeque<((String, u16, u16), u64)>,
 }
 
 impl DnsCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(64),
+            next_seq: 0,
             map: HashMap::with_capacity(capacity.min(4096)),
             order: VecDeque::with_capacity(capacity.min(4096)),
         }
@@ -670,28 +673,39 @@ impl DnsCache {
     }
 
     fn insert(&mut self, key: (String, u16, u16), packet: Vec<u8>, ttl_secs: u32, now: Instant) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         if let Some(existing) = self.map.get_mut(&key) {
             *existing = CacheEntry {
                 packet,
                 inserted_at: now,
                 ttl_secs,
+                seq,
             };
+            self.order.push_back((key, seq));
+            if self.order.len() > self.capacity.saturating_mul(2) {
+                self.order
+                    .retain(|(k, s)| self.map.get(k).is_some_and(|e| e.seq == *s));
+            }
             return;
         }
         while self.map.len() >= self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+            if let Some((old_key, old_seq)) = self.order.pop_front() {
+                if self.map.get(&old_key).is_some_and(|e| e.seq == old_seq) {
+                    self.map.remove(&old_key);
+                }
             } else {
                 break;
             }
         }
-        self.order.push_back(key.clone());
+        self.order.push_back((key.clone(), seq));
         self.map.insert(
             key,
             CacheEntry {
                 packet,
                 inserted_at: now,
                 ttl_secs,
+                seq,
             },
         );
     }
@@ -1353,11 +1367,14 @@ fn try_encrypted_tiers(
     req: &[u8],
     qname_lower: &str,
     ignore_cb: bool,
-) -> Option<(Vec<u8>, &'static str)> {
+) -> (Option<(Vec<u8>, &'static str)>, bool) {
+    let mut skipped_by_cb = false;
+
     // Tier 1: DoT (:853)
     for up in &state.cfg.dot_upstreams {
         let key = format!("dot:{}", up.addr);
         if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            skipped_by_cb = true;
             continue;
         }
         let label = format!("DoT {}", up.addr.ip());
@@ -1368,7 +1385,7 @@ fn try_encrypted_tiers(
                 }
                 state.health.record_success(&key);
                 *state.stats.last_upstream.lock().unwrap() = label;
-                return Some((resp, "DOT"));
+                return (Some((resp, "DOT")), skipped_by_cb);
             }
             None => state.health.record_failure(&key, Instant::now()),
         }
@@ -1378,6 +1395,7 @@ fn try_encrypted_tiers(
     for up in &state.cfg.doh_upstreams {
         let key = format!("doh:{}", up.addr);
         if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            skipped_by_cb = true;
             continue;
         }
         let label = format!("DoH {}", up.addr.ip());
@@ -1389,7 +1407,7 @@ fn try_encrypted_tiers(
                 state.health.record_success(&key);
                 state.stats.doh_queries.fetch_add(1, Ordering::Relaxed);
                 *state.stats.last_upstream.lock().unwrap() = label;
-                return Some((resp, "DOH"));
+                return (Some((resp, "DOH")), skipped_by_cb);
             }
             None => state.health.record_failure(&key, Instant::now()),
         }
@@ -1411,6 +1429,7 @@ fn try_encrypted_tiers(
             WgUpstream::Udp(u) => (format!("wg:udp:{u}"), *u, forward_udp(*u, req, 1000)),
         };
         if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            skipped_by_cb = true;
             continue;
         }
         let label = format!("WG {}", addr.ip());
@@ -1422,13 +1441,13 @@ fn try_encrypted_tiers(
                 state.health.record_success(&key);
                 state.stats.wg_queries.fetch_add(1, Ordering::Relaxed);
                 *state.stats.last_upstream.lock().unwrap() = label;
-                return Some((resp, "WG"));
+                return (Some((resp, "WG")), skipped_by_cb);
             }
             None => state.health.record_failure(&key, Instant::now()),
         }
     }
 
-    None
+    (None, skipped_by_cb)
 }
 
 fn resolve_upstream(
@@ -1436,12 +1455,12 @@ fn resolve_upstream(
     req: &[u8],
     qname_lower: &str,
 ) -> Option<(Vec<u8>, &'static str)> {
-    if let Some(res) = try_encrypted_tiers(state, req, qname_lower, false) {
-        return Some(res);
+    let (enc_res, skipped_by_cb) = try_encrypted_tiers(state, req, qname_lower, false);
+    if enc_res.is_some() {
+        return enc_res;
     }
 
     // Tier 4: WAN UDP fallback (ONLY if hijack canary / poison lock is inactive)
-    let mut poisoned = false;
     if !state.stats.is_udp_hijacked() {
         for &udp_addr in &state.cfg.udp_fallbacks {
             let key = format!("udp:{udp_addr}");
@@ -1452,7 +1471,6 @@ fn resolve_upstream(
             match forward_udp(udp_addr, req, 800) {
                 Some(resp) => {
                     if check_and_record_poison(state, &resp, qname_lower, &label, true) {
-                        poisoned = true;
                         break;
                     }
                     state.health.record_success(&key);
@@ -1464,11 +1482,11 @@ fn resolve_upstream(
         }
     }
 
-    // Forced bypass sweep ignoring circuit-breaker cooldowns (recovers from transient outages or UDP poisoning)
-    if poisoned || state.stats.is_udp_hijacked() {
-        return try_encrypted_tiers(state, req, qname_lower, true);
+    // Forced bypass sweep ONLY when an encrypted upstream was skipped by circuit breaker cooldown
+    if skipped_by_cb {
+        return try_encrypted_tiers(state, req, qname_lower, true).0;
     }
-    try_encrypted_tiers(state, req, qname_lower, true)
+    None
 }
 
 fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> Vec<u8> {
@@ -2430,5 +2448,40 @@ rebind_allow=msftncsi.com,example.local
         assert!(cfg.anti_poison);
         assert_eq!(cfg.canary_ip, Some("198.51.100.9:53".parse().unwrap()));
         assert_eq!(cfg.rebind_allow, vec!["msftncsi.com", "example.local"]);
+    }
+
+    #[test]
+    fn dns_cache_refresh_preserves_hot_entry_from_stale_fifo_eviction() {
+        let mut cache = DnsCache::new(64);
+        let t0 = Instant::now();
+        let pkt = make_a_reply("a.com", [1, 1, 1, 1]);
+        let hot_key = ("a.com".to_string(), 1u16, 1u16);
+        cache.insert(hot_key.clone(), pkt.clone(), 60, t0);
+        for i in 1..64 {
+            cache.insert((format!("d{i}.com"), 1u16, 1u16), pkt.clone(), 60, t0);
+        }
+        // Refresh hot entry before inserting the 64th new domain
+        cache.insert(
+            hot_key.clone(),
+            pkt.clone(),
+            120,
+            t0 + Duration::from_secs(10),
+        );
+        cache.insert(
+            ("new64.com".to_string(), 1u16, 1u16),
+            pkt,
+            60,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(cache
+            .get(&hot_key, t0 + Duration::from_secs(11), [0x12, 0x34])
+            .is_some());
+        assert!(cache
+            .get(
+                &("d1.com".to_string(), 1u16, 1u16),
+                t0 + Duration::from_secs(11),
+                [0x12, 0x34]
+            )
+            .is_none());
     }
 }

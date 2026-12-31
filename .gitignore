@@ -2,3 +2,4 @@ release/
 __pycache__/
 *.pyc
 rust/nr3053d/target/
+rust/nr3053-dns/target/
