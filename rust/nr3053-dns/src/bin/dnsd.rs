@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nr3053_dns::fdb::{FilterDecision, MmapFilterDb};
+use nr3053_dns::quic::{QuicPool, QuicUpstream};
 use nr3053_dns::tz::{format_hms_at, read_system_tz_offset_secs, unix_now_secs};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -109,6 +110,8 @@ struct DohUpstream {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WgUpstream {
+    Doh3(QuicUpstream),
+    Doq(QuicUpstream),
     Dot(DotUpstream),
     Doh(DohUpstream),
     Udp(SocketAddr),
@@ -121,6 +124,8 @@ struct Config {
     listen_http: String,
     filter_bin: PathBuf,
     local_dns: SocketAddr,
+    doh3_upstreams: Vec<QuicUpstream>,
+    doq_upstreams: Vec<QuicUpstream>,
     dot_upstreams: Vec<DotUpstream>,
     doh_upstreams: Vec<DohUpstream>,
     wg_upstreams: Vec<WgUpstream>,
@@ -143,6 +148,40 @@ impl Default for Config {
             listen_http: "0.0.0.0:3000".to_string(),
             filter_bin: PathBuf::from("/etc/nr3053-dns/filter.bin"),
             local_dns: "127.0.0.1:5353".parse().unwrap(),
+            doh3_upstreams: vec![
+                QuicUpstream {
+                    addr: "1.1.1.1:443".parse().unwrap(),
+                    sni: "cloudflare-dns.com".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+                QuicUpstream {
+                    addr: "1.0.0.1:443".parse().unwrap(),
+                    sni: "cloudflare-dns.com".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+                QuicUpstream {
+                    addr: "8.8.8.8:443".parse().unwrap(),
+                    sni: "dns.google".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+                QuicUpstream {
+                    addr: "9.9.9.9:443".parse().unwrap(),
+                    sni: "dns.quad9.net".to_string(),
+                    path: "/dns-query".to_string(),
+                },
+            ],
+            doq_upstreams: vec![
+                QuicUpstream {
+                    addr: "9.9.9.9:853".parse().unwrap(),
+                    sni: "dns.quad9.net".to_string(),
+                    path: String::new(),
+                },
+                QuicUpstream {
+                    addr: "149.112.112.112:853".parse().unwrap(),
+                    sni: "dns.quad9.net".to_string(),
+                    path: String::new(),
+                },
+            ],
             dot_upstreams: vec![
                 DotUpstream {
                     addr: "1.1.1.1:853".parse().unwrap(),
@@ -232,8 +271,32 @@ fn parse_doh_upstream(raw: &str) -> Option<DohUpstream> {
     })
 }
 
+fn parse_quic_upstream(raw: &str, default_path: &str) -> Option<QuicUpstream> {
+    let (ip_port, sni_path) = raw.trim().split_once('@')?;
+    let addr = ip_port.trim().parse().ok()?;
+    let sni_path = sni_path.trim();
+    let (sni, path) = match sni_path.split_once('/') {
+        Some((s, p)) => (s.trim(), format!("/{}", p.trim())),
+        None => (sni_path, default_path.to_string()),
+    };
+    if sni.is_empty() {
+        return None;
+    }
+    Some(QuicUpstream {
+        addr,
+        sni: sni.to_string(),
+        path,
+    })
+}
+
 fn parse_wg_upstream(raw: &str) -> Option<WgUpstream> {
     let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("doh3://") {
+        return parse_quic_upstream(rest, "/dns-query").map(WgUpstream::Doh3);
+    }
+    if let Some(rest) = s.strip_prefix("doq://") {
+        return parse_quic_upstream(rest, "").map(WgUpstream::Doq);
+    }
     if let Some(rest) = s.strip_prefix("dot://") {
         return parse_dot_upstream(rest).map(WgUpstream::Dot);
     }
@@ -274,6 +337,38 @@ fn parse_config_str(txt: &str) -> Config {
             "local_dns" => {
                 if let Ok(a) = val.parse() {
                     cfg.local_dns = a;
+                }
+            }
+            "doh3_upstreams" => {
+                if val.is_empty()
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                {
+                    cfg.doh3_upstreams.clear();
+                } else {
+                    let list: Vec<QuicUpstream> = val
+                        .split(',')
+                        .filter_map(|s| parse_quic_upstream(s, "/dns-query"))
+                        .collect();
+                    if !list.is_empty() {
+                        cfg.doh3_upstreams = list;
+                    }
+                }
+            }
+            "doq_upstreams" => {
+                if val.is_empty()
+                    || val.eq_ignore_ascii_case("off")
+                    || val.eq_ignore_ascii_case("none")
+                {
+                    cfg.doq_upstreams.clear();
+                } else {
+                    let list: Vec<QuicUpstream> = val
+                        .split(',')
+                        .filter_map(|s| parse_quic_upstream(s, ""))
+                        .collect();
+                    if !list.is_empty() {
+                        cfg.doq_upstreams = list;
+                    }
                 }
             }
             "dot_upstreams" => {
@@ -728,6 +823,8 @@ struct StatsState {
     total_queries: AtomicU64,
     blocked_queries: AtomicU64,
     cache_hits: AtomicU64,
+    doh3_queries: AtomicU64,
+    doq_queries: AtomicU64,
     doh_queries: AtomicU64,
     wg_queries: AtomicU64,
     poison_blocked: AtomicU64,
@@ -749,6 +846,8 @@ impl StatsState {
             total_queries: AtomicU64::new(0),
             blocked_queries: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
+            doh3_queries: AtomicU64::new(0),
+            doq_queries: AtomicU64::new(0),
             doh_queries: AtomicU64::new(0),
             wg_queries: AtomicU64::new(0),
             poison_blocked: AtomicU64::new(0),
@@ -1049,6 +1148,7 @@ struct SharedState {
     db: RwLock<Option<Arc<MmapFilterDb>>>,
     cache: Mutex<DnsCache>,
     stats: StatsState,
+    quic: QuicPool,
     dot: TlsPool,
     doh: TlsPool,
     health: HealthTracker,
@@ -1370,7 +1470,51 @@ fn try_encrypted_tiers(
 ) -> (Option<(Vec<u8>, &'static str)>, bool) {
     let mut skipped_by_cb = false;
 
-    // Tier 1: DoT (:853)
+    // Tier 1A: DoH3 (HTTP/3 over QUIC UDP :443)
+    for up in &state.cfg.doh3_upstreams {
+        let key = format!("doh3:{}", up.addr);
+        if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            skipped_by_cb = true;
+            continue;
+        }
+        let label = format!("DoH3 {}", up.addr.ip());
+        match state.quic.query_doh3(up, req) {
+            Some(resp) => {
+                if check_and_record_poison(state, &resp, qname_lower, &label, false) {
+                    continue;
+                }
+                state.health.record_success(&key);
+                state.stats.doh3_queries.fetch_add(1, Ordering::Relaxed);
+                *state.stats.last_upstream.lock().unwrap() = label;
+                return (Some((resp, "DOH3")), skipped_by_cb);
+            }
+            None => state.health.record_failure(&key, Instant::now()),
+        }
+    }
+
+    // Tier 1B: DoQ (RFC 9250 over QUIC UDP :853)
+    for up in &state.cfg.doq_upstreams {
+        let key = format!("doq:{}", up.addr);
+        if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
+            skipped_by_cb = true;
+            continue;
+        }
+        let label = format!("DoQ {}", up.addr.ip());
+        match state.quic.query_doq(up, req) {
+            Some(resp) => {
+                if check_and_record_poison(state, &resp, qname_lower, &label, false) {
+                    continue;
+                }
+                state.health.record_success(&key);
+                state.stats.doq_queries.fetch_add(1, Ordering::Relaxed);
+                *state.stats.last_upstream.lock().unwrap() = label;
+                return (Some((resp, "DOQ")), skipped_by_cb);
+            }
+            None => state.health.record_failure(&key, Instant::now()),
+        }
+    }
+
+    // Tier 2: DoT (:853)
     for up in &state.cfg.dot_upstreams {
         let key = format!("dot:{}", up.addr);
         if !ignore_cb && !state.health.is_available(&key, Instant::now()) {
@@ -1416,6 +1560,16 @@ fn try_encrypted_tiers(
     // Tier 3: WireGuard Escape Hatch (wg0)
     for up in &state.cfg.wg_upstreams {
         let (key, addr, res) = match up {
+            WgUpstream::Doh3(q) => (
+                format!("wg:doh3:{}", q.addr),
+                q.addr,
+                state.quic.query_doh3(q, req),
+            ),
+            WgUpstream::Doq(q) => (
+                format!("wg:doq:{}", q.addr),
+                q.addr,
+                state.quic.query_doq(q, req),
+            ),
             WgUpstream::Dot(d) => (
                 format!("wg:dot:{}", d.addr),
                 d.addr,
@@ -1590,7 +1744,7 @@ fn handle_dns_packet(state: &Arc<SharedState>, req: &[u8], client_ip: &str) -> V
     match resolve_upstream(state, req, &q.qname_lower) {
         Some((mut resp, via)) => {
             let ms = start.elapsed().as_millis() as u64;
-            if via == "DOT" || via == "DOH" || via == "WG" {
+            if matches!(via, "DOH3" | "DOQ" | "DOT" | "DOH" | "WG") {
                 state.stats.last_dot_ms.store(ms, Ordering::Relaxed);
             }
             if resp.len() >= 12 {
@@ -1949,6 +2103,8 @@ fn build_stats_json(state: &SharedState) -> String {
     let total = state.stats.total_queries.load(Ordering::Relaxed);
     let blocked = state.stats.blocked_queries.load(Ordering::Relaxed);
     let hits = state.stats.cache_hits.load(Ordering::Relaxed);
+    let doh3 = state.stats.doh3_queries.load(Ordering::Relaxed);
+    let doq = state.stats.doq_queries.load(Ordering::Relaxed);
     let doh = state.stats.doh_queries.load(Ordering::Relaxed);
     let wg = state.stats.wg_queries.load(Ordering::Relaxed);
     let poison = state.stats.poison_blocked.load(Ordering::Relaxed);
@@ -2008,7 +2164,7 @@ fn build_stats_json(state: &SharedState) -> String {
     };
 
     format!(
-        "{{\"uptime_secs\":{uptime},\"total_queries\":{total},\"blocked_queries\":{blocked},\"cache_hits\":{hits},\"doh_queries\":{doh},\"wg_queries\":{wg},\"poison_blocked\":{poison},\"hijack_detected\":{hijack},\"wan_gateway\":\"{}\",\"last_dot_ms\":{dot_ms},\"paused_secs\":{paused_secs},\"last_upstream\":\"{}\",\"compiled_ts\":{compiled_ts},\"allow_count\":{allow_cnt},\"block_count\":{block_cnt},\"sha256_prefix\":\"{}\",\"top_blocked\":[{top_json}],\"recent\":[{rec_json}]}}",
+        "{{\"uptime_secs\":{uptime},\"total_queries\":{total},\"blocked_queries\":{blocked},\"cache_hits\":{hits},\"doh3_queries\":{doh3},\"doq_queries\":{doq},\"doh_queries\":{doh},\"wg_queries\":{wg},\"poison_blocked\":{poison},\"hijack_detected\":{hijack},\"wan_gateway\":\"{}\",\"last_dot_ms\":{dot_ms},\"paused_secs\":{paused_secs},\"last_upstream\":\"{}\",\"compiled_ts\":{compiled_ts},\"allow_count\":{allow_cnt},\"block_count\":{block_cnt},\"sha256_prefix\":\"{}\",\"top_blocked\":[{top_json}],\"recent\":[{rec_json}]}}",
         json_escape(&wan_gw),
         json_escape(&last_up),
         json_escape(&sha_prefix)
@@ -2193,6 +2349,7 @@ fn main() {
     let state = Arc::new(SharedState {
         cache: Mutex::new(DnsCache::new(cfg.cache_capacity)),
         stats: StatsState::new(wan_gw),
+        quic: QuicPool::new(),
         dot: TlsPool::new(Arc::clone(&tls_cfg)),
         doh: TlsPool::new(tls_cfg),
         health: HealthTracker::new(),
@@ -2271,6 +2428,7 @@ fn main() {
         }
         let now = Instant::now();
         if now.saturating_duration_since(last_prune) >= Duration::from_secs(5) {
+            state.quic.prune_idle();
             state.dot.prune_idle();
             state.doh.prune_idle();
             last_prune = now;

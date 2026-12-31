@@ -27,6 +27,7 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1b2440;word-break
 th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase}
 .st-blk{color:var(--bad);font-weight:600}
 .st-hit{color:var(--ok)}
+.st-quic{color:#38bdf8;font-weight:700}
 .st-dot{color:var(--acc)}
 .st-doh{color:#2dd4bf;font-weight:600}
 .st-wg{color:#c084fc;font-weight:600}
@@ -101,6 +102,8 @@ async function refresh(){
     document.getElementById('qCachePct').textContent = (s.total_queries?((s.cache_hits*100/s.total_queries).toFixed(1)+'%'):'0%');
     document.getElementById('qLat').textContent = s.last_dot_ms+' ms';
     const extraUp = [];
+    if (s.doh3_queries) extraUp.push(`DoH3:${s.doh3_queries}`);
+    if (s.doq_queries) extraUp.push(`DoQ:${s.doq_queries}`);
     if (s.doh_queries) extraUp.push(`DoH:${s.doh_queries}`);
     if (s.wg_queries) extraUp.push(`WG:${s.wg_queries}`);
     if (s.poison_blocked) extraUp.push(`Poison:${s.poison_blocked}`);
@@ -109,7 +112,7 @@ async function refresh(){
     document.getElementById('topBody').innerHTML = (s.top_blocked||[]).map(x=>
       `<tr><td>${x.domain}</td><td>${x.hits}</td></tr>`).join('');
     document.getElementById('recBody').innerHTML = (s.recent||[]).map(x=>{
-      const cls = x.status==='BLOCKED'?'st-blk':x.status==='CACHE'?'st-hit':x.status==='DOT'?'st-dot':x.status==='DOH'?'st-doh':x.status==='WG'?'st-wg':x.status==='LOCAL'?'st-loc':'st-err';
+      const cls = x.status==='BLOCKED'?'st-blk':x.status==='CACHE'?'st-hit':(x.status==='DOH3'||x.status==='DOQ')?'st-quic':x.status==='DOT'?'st-dot':x.status==='DOH'?'st-doh':x.status==='WG'?'st-wg':x.status==='LOCAL'?'st-loc':'st-err';
       const tm = x.ts ? new Date(x.ts*1000).toLocaleTimeString('vi-VN',{hour12:false}) : x.time;
       return `<tr><td>${tm}</td><td>${x.client}</td><td>${x.domain}</td><td>${x.qtype}</td><td class="${cls}">${x.status}</td><td>${x.ms}</td></tr>`;
     }).join('');

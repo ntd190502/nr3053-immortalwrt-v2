@@ -374,6 +374,9 @@ fn apply_hnat(role: &str, force_settings: bool) {
         write_if_exists(&format!("{HNAT_DIR}/hook_toggle"), "1\n");
         reapplied = true;
     }
+    if force_settings && read_first_line(&format!("{HNAT_DIR}/hnat_lan2_if")) == "eth2" {
+        write_if_exists(&format!("{HNAT_DIR}/hnat_lan2_if"), "/\n");
+    }
     if force_settings || reapplied {
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "1 5\n");
         write_if_exists(&format!("{HNAT_DIR}/hnat_setting"), "7 0\n");
@@ -496,10 +499,26 @@ fn apply_conntrack_max(role: &str) {
     }
 }
 
+fn apply_kernel_hardening() {
+    let pairs = [
+        ("/proc/sys/net/core/rmem_default", "262144\n"),
+        ("/proc/sys/net/core/wmem_default", "262144\n"),
+        ("/proc/sys/net/core/rmem_max", "4194304\n"),
+        ("/proc/sys/net/core/wmem_max", "4194304\n"),
+        ("/proc/sys/net/core/optmem_max", "131072\n"),
+        ("/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal", "1\n"),
+        ("/proc/sys/fs/suid_dumpable", "0\n"),
+    ];
+    for (path, val) in pairs {
+        write_if_exists(path, val);
+    }
+}
+
 pub fn apply_all(sync_uci: bool) {
     let role = uci::get_role();
     let stealth = uci::get_stealth_led();
 
+    apply_kernel_hardening();
     write_if_exists(WARP_STAT, "0\n");
     apply_warp_dynamic_bm();
     apply_bridge_snooping();

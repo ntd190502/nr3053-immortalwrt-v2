@@ -1,8 +1,15 @@
-# ImmortalWrt 25.12 v4.3 Silicon Max (Aurora + Rust `nr3053d v4.3` + `nr3053-dns v4.3`) — Viettel NR3053
+# ImmortalWrt 25.12 v4.4 Silicon Max (Aurora + Rust `nr3053d v4.4` + `nr3053-dns v4.4` QUIC DoH3/DoQ) — Viettel NR3053
 
-Bản nâng cấp **v4.3 Silicon Max** dựa trên **ImmortalWrt 25.12 (Kernel 6.12.x + MediaTek SDK `mtwifi` / PPE0 HNAT v4 / WARP WED v2.2)** cho **Viettel SDMC NR3053 (MT7981B)**.
+Bản nâng cấp **v4.4 Silicon Max** dựa trên **ImmortalWrt 25.12 (Kernel 6.12.x + MediaTek SDK `mtwifi` / PPE0 HNAT v4 / WARP WED v2.2)** cho **Viettel SDMC NR3053 (MT7981B)**.
 
-## Điểm mới trên v4.0 / v4.1 / v4.2 / v4.3
+## Điểm mới trên v4.0 / v4.1 / v4.2 / v4.3 / v4.4
+- **Tối ưu Kernel & Silicon Max (v4.4):**
+  - Mở rộng socket buffer cho WireGuard `wg0` và QUIC bursts (`rmem_default`/`wmem_default=262144`, `rmem_max`/`wmem_max=4194304`, `optmem_max=131072`), bật `nf_conntrack_tcp_be_liberal=1` (chống drop `out of window` giả từ HNAT PPE0 slow-path), khóa `fs.suid_dumpable=0` và đặt `network.globals.packet_steering='0'` tránh tranh chấp với RPS/XPS của `nr3053d`.
+  - `nr3053d v4.4.0`: thêm `apply_kernel_hardening()` và dọn `hnat_lan2_if` (`eth2` → `/`) an toàn không chạm `hook_toggle`.
+- **QUIC DNS Engine (`nr3053-dnsd v4.4.0`):**
+  - Bổ sung `quinn-proto` sans-I/O (không kéo `tokio`): **Tier 1A DoH3** (HTTP/3 over QUIC `:443`, `1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `9.9.9.9`) và **Tier 1B DoQ** (RFC 9250 `:853`, `9.9.9.9`, `149.112.112.112`), fallback liền mạch sang DoT → DoH → WG → UDP.
+- **Rust DPI Bypass (`nr3053-dpi v4.4.0`):**
+  - Thay bản Go bằng Rust thuần `libc` (`~511 KB` static musl, `VmRSS ~0.5 MB`), phân mảnh 2 lớp **TLS Record Fragmentation ngay giữa SNI + TCP split**.
 - **Mở khóa phần cứng tối đa (Silicon Max):**
   - Nối 3 ô hiệu chuẩn laser nhà máy eFuse (`0x8c8..0x8c9`: `intr`, `rx_imp`, `tx_imp`) vào cổng **USB 3.0 SerDes PHY (`&u3port0`)**.
   - Khóa `mtketh-ppe-num = <1>` (dọn sạch bảng DMA chết `PPE1` không có đường mạch vật lý, giữ nguyên 100% `PPE0 + WED0 + WOCPU` cho Wi-Fi/LAN).
